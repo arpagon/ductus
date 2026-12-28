@@ -1,0 +1,96 @@
+{
+  "scenario_name": "inkless_quadrupod",
+  "text": "Air trace\nno ink",
+  "seed": 108,
+  "style": {
+    "font": "EMSReadability",
+    "x_height_mm": 5.8,
+    "slant_deg": 6.0,
+    "letter_spacing_scale": 1.06,
+    "word_spacing_scale": 1.05,
+    "line_spacing_mm": 14.5,
+    "baseline_drift_mm": 0.30,
+    "size_jitter": 0.05,
+    "slant_jitter_deg": 1.8,
+    "motor_jitter_mm": 0.04,
+    "cursive_connect": false,
+    "writing_speed_mm_s": 78.0,
+    "curvature_beta": 0.3333,
+    "curvature_r0_mm": 12.0,
+    "stroke_pause_ms": 30.0,
+    "word_pause_ms": 125.0,
+    "lift_height_mm": 6.5,
+    "approach_s": 0.25,
+    "retract_s": 0.25
+  },
+  "writer": {
+    "handedness": "right",
+    "grip": "dynamic_quadrupod",
+    "hand_length_mm": 178.0,
+    "hand_breadth_mm": 78.0,
+    "pen_elevation_deg": 54.0,
+    "pen_azimuth_deg": -40.0,
+    "skin_rgb_srgb": [0.64, 0.44, 0.33],
+    "sleeve_rgb_srgb": [0.26, 0.18, 0.16],
+    "pressure_mean": 0.62
+  },
+  "pen": {
+    "pen_type": "fountain",
+    "ink_visible": false,
+    "ink_rgb_srgb": [0.05, 0.05, 0.08],
+    "barrel_rgb_srgb": [0.14, 0.10, 0.12],
+    "base_stroke_width_mm": 0.50,
+    "pen_length_mm": 140.0,
+    "pen_radius_mm": 4.8
+  },
+  "paper": {
+    "width_m": 0.210,
+    "depth_m": 0.148,
+    "style": "blank",
+    "margin_left_m": 0.025,
+    "margin_top_m": 0.032,
+    "paper_rgb_srgb": [0.96, 0.95, 0.92],
+    "desk_rgb_srgb": [0.22, 0.24, 0.26]
+  },
+  "occluders": [],
+  "cameras": [
+    {
+      "name": "cam_00_overhead",
+      "eye": [-0.015, 0.34, 0.055],
+      "target": [0.005, 0.0, 0.005],
+      "fov_y_deg": 34.0,
+      "roll_deg": 0.0,
+      "f_stop": 8.0,
+      "exposure": 1.12
+    },
+    {
+      "name": "cam_01_oblique_left",
+      "eye": [-0.18, 0.20, 0.17],
+      "target": [0.005, 0.008, 0.005],
+      "fov_y_deg": 32.0,
+      "roll_deg": 0.0,
+      "f_stop": 7.1,
+      "exposure": 1.12
+    },
+    {
+      "name": "cam_02_front_right",
+      "eye": [0.16, 0.22, -0.18],
+      "target": [0.005, 0.008, 0.005],
+      "fov_y_deg": 32.0,
+      "roll_deg": 0.0,
+      "f_stop": 7.1,
+      "exposure": 1.12
+    }
+  ],
+  "render": {
+    "width_px": 640,
+    "height_px": 360,
+    "fps": 30,
+    "beauty_spp": 24,
+    "beauty_bounces": 4,
+    "beauty_denoise": 3,
+    "aov_trace_backend": "cpu",
+    "beauty_trace_backend": "wgpu",
+    "shutter_deg": 120.0
+  }
+}

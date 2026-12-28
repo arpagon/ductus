@@ -1,0 +1,117 @@
+{
+  "scenario_name": "occluded_lateral",
+  "text": "Test occl\nleft",
+  "seed": 314,
+  "style": {
+    "font": "HersheyScript1",
+    "x_height_mm": 5.6,
+    "slant_deg": 12.0,
+    "letter_spacing_scale": 1.02,
+    "word_spacing_scale": 1.0,
+    "line_spacing_mm": 14.0,
+    "baseline_drift_mm": 0.40,
+    "size_jitter": 0.055,
+    "slant_jitter_deg": 2.4,
+    "motor_jitter_mm": 0.045,
+    "cursive_connect": true,
+    "writing_speed_mm_s": 76.0,
+    "curvature_beta": 0.3333,
+    "curvature_r0_mm": 12.0,
+    "stroke_pause_ms": 28.0,
+    "word_pause_ms": 120.0,
+    "lift_height_mm": 6.0,
+    "approach_s": 0.25,
+    "retract_s": 0.25
+  },
+  "writer": {
+    "handedness": "left",
+    "grip": "lateral_tripod",
+    "hand_length_mm": 192.0,
+    "hand_breadth_mm": 86.0,
+    "pen_elevation_deg": 56.0,
+    "pen_azimuth_deg": -36.0,
+    "skin_rgb_srgb": [0.80, 0.62, 0.50],
+    "sleeve_rgb_srgb": [0.18, 0.28, 0.22],
+    "pressure_mean": 0.72
+  },
+  "pen": {
+    "pen_type": "pencil",
+    "ink_visible": true,
+    "ink_rgb_srgb": [0.22, 0.22, 0.24],
+    "barrel_rgb_srgb": [0.86, 0.66, 0.14],
+    "base_stroke_width_mm": 0.56,
+    "pen_length_mm": 146.0,
+    "pen_radius_mm": 3.8
+  },
+  "paper": {
+    "width_m": 0.210,
+    "depth_m": 0.148,
+    "style": "grid",
+    "margin_left_m": 0.025,
+    "margin_top_m": 0.032,
+    "paper_rgb_srgb": [0.95, 0.94, 0.91],
+    "desk_rgb_srgb": [0.30, 0.24, 0.18]
+  },
+  "occluders": [
+    {
+      "name": "desk_cup",
+      "kind": "cylinder",
+      "center": [0.055, 0.038, 0.050],
+      "size": [0.056, 0.076, 0.056],
+      "yaw_deg": 0.0,
+      "rgb_srgb": [0.18, 0.34, 0.38],
+      "roughness": 0.24,
+      "metallic": 0.0
+    },
+    {
+      "name": "wooden_block",
+      "kind": "box",
+      "center": [0.005, 0.018, -0.058],
+      "size": [0.072, 0.036, 0.024],
+      "yaw_deg": 8.0,
+      "rgb_srgb": [0.48, 0.33, 0.20],
+      "roughness": 0.55,
+      "metallic": 0.0
+    }
+  ],
+  "cameras": [
+    {
+      "name": "cam_00_overhead_clear",
+      "eye": [0.025, 0.34, 0.055],
+      "target": [0.0, 0.0, 0.005],
+      "fov_y_deg": 35.0,
+      "roll_deg": 0.0,
+      "f_stop": 8.0,
+      "exposure": 1.10
+    },
+    {
+      "name": "cam_01_occluded_by_cup",
+      "eye": [0.17, 0.12, 0.15],
+      "target": [0.0, 0.008, 0.005],
+      "fov_y_deg": 32.0,
+      "roll_deg": 0.0,
+      "f_stop": 7.1,
+      "exposure": 1.10
+    },
+    {
+      "name": "cam_02_low_self_occluding",
+      "eye": [-0.21, 0.13, 0.14],
+      "target": [0.0, 0.010, 0.005],
+      "fov_y_deg": 32.0,
+      "roll_deg": 0.0,
+      "f_stop": 7.1,
+      "exposure": 1.10
+    }
+  ],
+  "render": {
+    "width_px": 640,
+    "height_px": 360,
+    "fps": 30,
+    "beauty_spp": 24,
+    "beauty_bounces": 4,
+    "beauty_denoise": 3,
+    "aov_trace_backend": "cpu",
+    "beauty_trace_backend": "wgpu",
+    "shutter_deg": 120.0
+  }
+}

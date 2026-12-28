@@ -1,0 +1,67 @@
+# Dependencies and build outputs
+node_modules/
+dist/
+build/
+third_party/
+.tools/
+
+# Python environments and bytecode
+.venv/
+__pycache__/
+*.py[cod]
+
+# Local config and secrets
+.env
+*.env
+.secrets/
+
+# Logs, caches, and temporary files
+*.log
+*.bundle
+.cache/
+tmp/
+temp/
+
+# Heavy artifact directories
+video/
+videos/
+frames/
+datasets/
+models/
+checkpoints/
+weights/
+cache/videos/
+outputs/heavy/
+outputs/*/aov/
+outputs/*/bloodshot_input/
+outputs/*/videos/
+outputs/*/diagnostics/still_*.png
+outputs/*/annotations.json
+
+# Large generated outputs, model artifacts, and local databases
+*.mp4
+*.mov
+*.mkv
+*.avi
+*.webm
+*.m4v
+*.m2ts
+*.mpg
+*.mpeg
+*.exr
+*.npy
+*.npz
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.safetensors
+*.db
+*.sqlite
+*.sqlite3
+*.duckdb
+
+# Tool-specific caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
