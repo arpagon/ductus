@@ -151,8 +151,12 @@ def _build_overview_sheet(
         ci = c_meta["cam_index"]
         cname = c_meta["name"]
         cam_gt = fr["cameras"][cname]
+        still_p = out_dir / "diagnostics" / f"still_cam_{ci:02d}_f{sample_frame:04d}.png"
         mp4 = out_dir / "videos" / f"cam_{ci:02d}.mp4"
-        rgb = _extract_video_frame(mp4, sample_frame)
+        if still_p.is_file():
+            rgb = cv2.imread(str(still_p), cv2.IMREAD_COLOR)
+        else:
+            rgb = _extract_video_frame(mp4, sample_frame)
         overlay = _draw_gt_overlay(rgb, cam_gt, fr)
 
         sem_path = out_dir / "aov" / f"cam_{ci:02d}" / "seg_semantic" / f"frame_{sample_frame:04d}.png"
@@ -193,8 +197,15 @@ def run_generation_pipeline(
     out_dir: Path,
     render_videos: bool = True,
     keep_raw_exr: bool = False,
+    selected_frames: Optional[List[int]] = None,
 ) -> Dict:
-    """Execute complete deterministic synthetic handwriting generation pipeline."""
+    """Execute complete deterministic synthetic handwriting generation pipeline.
+
+    When `selected_frames` is provided (lightweight opt-in frame mode), renders exact
+    beauty PNG stills + CPU pinhole depth/ID AOVs strictly for those frame indices
+    (avoiding bulky full-clip video/depth dumps) while preserving full manifest,
+    annotations, AOV verification, and overview QA sheets.
+    """
     t_total_0 = time.perf_counter()
     cfg.ensure_default_cameras()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -239,6 +250,7 @@ def run_generation_pipeline(
     # 4. Bloodshot --lint check (Camera 0 beauty mode)
     base_env = {
         "HW_TIMELINE": str(timeline_path),
+        "HW_ASSETS_DIR": str(assets_root),
         "HW_SPP": str(cfg.render.beauty_spp),
         "HW_BOUNCES": str(cfg.render.beauty_bounces),
         "HW_DENOISE": str(cfg.render.beauty_denoise),
@@ -247,7 +259,14 @@ def run_generation_pipeline(
     lint_proc = subprocess.run(
         [str(bs_bin), "--lint"],
         cwd=str(bs_root),
-        env={**os.environ, **base_env, "HW_CAM": "0", "HW_AOV": "0"},
+        env={
+            **os.environ,
+            **base_env,
+            "HW_CAM": "0",
+            "HW_AOV": "0",
+            "HW_FRAME_START": "0",
+            "HW_FRAME_END": "0",
+        },
         capture_output=True,
         text=True,
         check=False,
@@ -271,8 +290,107 @@ def run_generation_pipeline(
     # Pick deterministic representative mid-writing pen-down frame for keyframe stills & QA sheet
     pen_down_frames = [fr.frame_index for fr in rig.frames if fr.pen_down and fr.frame_index > n_frames // 3]
     rep_frame = pen_down_frames[len(pen_down_frames) // 2] if pen_down_frames else (n_frames // 2)
+    target_frames: Optional[List[int]] = None
+    if selected_frames is not None:
+        target_frames = sorted({max(0, min(n_frames - 1, int(k))) for k in selected_frames})
+        if target_frames:
+            rep_frame = target_frames[len(target_frames) // 2]
 
-    if render_videos:
+    if render_videos and target_frames is not None:
+        # Lightweight targeted-frame mode: beauty PNGs + exact pinhole CPU AOVs per requested frame
+        for cam in cameras:
+            ci = cam.cam_index
+            cam_tag = f"cam_{ci:02d}"
+            cam_aov_dir = out_dir / "aov" / cam_tag
+            dep_dir = cam_aov_dir / "depth"
+            sem_dir = cam_aov_dir / "seg_semantic"
+            ins_dir = cam_aov_dir / "seg_instance"
+            for d in (dep_dir, sem_dir, ins_dir, out_dir / "diagnostics"):
+                d.mkdir(parents=True, exist_ok=True)
+
+            dt_b_tot = 0.0
+            dt_a_tot = 0.0
+            dt_d_tot = 0.0
+            for k in target_frames:
+                still_out = out_dir / "diagnostics" / f"still_{cam_tag}_f{k:04d}.png"
+                dt_b_tot += _run_bloodshot(
+                    bs_bin,
+                    [
+                        "--size", f"{w_px}x{h_px}",
+                        "--scale", "1",
+                        "--still", str(still_out),
+                        "--at", f"f{k}",
+                    ],
+                    {
+                        **base_env,
+                        "HW_CAM": str(ci),
+                        "HW_AOV": "0",
+                        "HW_FRAME_START": str(k),
+                        "HW_FRAME_END": str(k),
+                        "BLOODSHOT_TRACE": cfg.render.beauty_trace_backend,
+                    },
+                    cwd=bs_root,
+                )
+                if k == rep_frame:
+                    keyframe_hashes[f"{cam_tag}_still_sha256"] = sha256_file(still_out)
+
+                with tempfile.TemporaryDirectory(prefix=f"bs_aov_{cam_tag}_f{k}_") as tmp_dir_s:
+                    tmp_dir = Path(tmp_dir_s)
+                    dt_a_tot += _run_bloodshot(
+                        bs_bin,
+                        [
+                            "--size", f"{w_px}x{h_px}",
+                            "--scale", "1",
+                            "--still", str(tmp_dir / "aov_dummy.png"),
+                            "--at", f"f{k}",
+                        ],
+                        {
+                            **base_env,
+                            "HW_CAM": str(ci),
+                            "HW_AOV": "1",
+                            "HW_FRAME_START": str(k),
+                            "HW_FRAME_END": str(k),
+                            "BLOODSHOT_TRACE": cfg.render.aov_trace_backend,
+                            "BLOODSHOT_AOV_DIR": str(tmp_dir),
+                            "BLOODSHOT_AOV": "depth,id",
+                        },
+                        cwd=bs_root,
+                    )
+                    t_dec0 = time.perf_counter()
+                    id_exr = tmp_dir / f"f{k}_id.exr"
+                    dp_exr = tmp_dir / f"f{k}_depth.exr"
+                    inst_map, sem_map, n_unk = decoder.decode_id_exr(id_exr)
+                    aov_unknown_pixels += n_unk
+                    z_map = read_depth_exr(dp_exr)
+                    if keep_raw_exr and k == rep_frame:
+                        shutil.copy2(id_exr, cam_aov_dir / f"f{k:04d}_id.exr")
+                        shutil.copy2(dp_exr, cam_aov_dir / f"f{k:04d}_depth.exr")
+                    np.save(str(dep_dir / f"frame_{k:04d}.npy"), z_map.astype(np.float32))
+                    cv2.imwrite(str(sem_dir / f"frame_{k:04d}.png"), sem_map)
+                    cv2.imwrite(str(ins_dir / f"frame_{k:04d}.png"), inst_map)
+
+                    cam_gt = ann["frames"][k]["cameras"][cam.name]
+                    u_px, v_px = cam_gt["pen_tip_2d_px"]
+                    z_exp = cam_gt["pen_tip_depth_m"]
+                    ver = verify_pen_tip_in_aov(u_px, v_px, z_exp, z_map, sem_map, search_radius_px=2)
+                    cam_gt["pen_tip_visible_render"] = ver["visible_render"]
+                    cam_gt["pen_tip_occluded_render"] = ver["occluded_render"]
+                    cam_gt["pen_tip_rendered_depth_m"] = ver["rendered_depth_m"]
+                    cam_gt["pen_tip_depth_error_mm"] = ver["depth_error_mm"]
+                    cam_gt["pen_tip_rendered_class"] = ver["rendered_class"]
+                    cam_gt["pen_tip_hit_within_2px"] = ver["tip_hit_within_radius"]
+                    dt_d_tot += time.perf_counter() - t_dec0
+
+            keyframe_hashes[f"{cam_tag}_depth_f{rep_frame:04d}_sha256"] = sha256_file(
+                dep_dir / f"frame_{rep_frame:04d}.npy"
+            )
+            keyframe_hashes[f"{cam_tag}_seg_f{rep_frame:04d}_sha256"] = sha256_file(
+                sem_dir / f"frame_{rep_frame:04d}.png"
+            )
+            beauty_times[cam_tag] = round(dt_b_tot, 4)
+            aov_times[cam_tag] = round(dt_a_tot, 4)
+            decode_times[cam_tag] = round(dt_d_tot, 4)
+    elif render_videos:
         for cam in cameras:
             ci = cam.cam_index
             cam_tag = f"cam_{ci:02d}"
@@ -312,6 +430,8 @@ def run_generation_pipeline(
                     **base_env,
                     "HW_CAM": str(ci),
                     "HW_AOV": "0",
+                    "HW_FRAME_START": str(rep_frame),
+                    "HW_FRAME_END": str(rep_frame),
                     "BLOODSHOT_TRACE": cfg.render.beauty_trace_backend,
                 },
                 cwd=bs_root,
@@ -429,6 +549,9 @@ def run_generation_pipeline(
         },
         "config": cfg.to_dict(),
         "summary": {
+            "hand_mode": cfg.writer.hand_mode,
+            "use_hdri": cfg.render.use_hdri if cfg.render.use_hdri is not None else (cfg.writer.hand_mode == "skinned_v2"),
+            "rendered_frames": target_frames if target_frames is not None else list(range(n_frames)),
             "num_frames": n_frames,
             "fps": fps,
             "duration_s": round(traj.total_duration_s, 6),

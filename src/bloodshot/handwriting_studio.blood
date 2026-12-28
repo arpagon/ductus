@@ -4,10 +4,19 @@
 /// `handwriting_synth` and renders synchronized photorealistic beauty passes (`HW_AOV=0`)
 /// or exact pixel-center pinhole AOV guide passes (`HW_AOV=1`) from any configured camera
 /// (`HW_CAM=0..K-1`) with zero recompilation.
+///
+/// Supports both:
+///   - `articulated_v1` (legacy flags bit 6 = 0): rigid articulated capsules + spheres
+///   - `skinned_v2`     (opt-in flags bit 6 = 1): continuous CC0 MakeHuman hm08 hand+forearm
+///     + sculpted fingernails driven by 17-bone Dual-Quaternion Skinning (DQS), analytic
+///     pen/paper soft-tissue contact conformity, regional PBR maps, millimeter-scale
+///     Christensen-Burley subsurface scattering, and optional CC0 studio HDRI lighting.
 namespace bloodshot.handwriting_studio
 
 priv const TIMELINE_MAGIC: u32 = 0x4857_5331u32 // "HWS1"
+priv const HAND_ASSET_MAGIC: u32 = 0x484D_5632u32 // "HMV2"
 priv const FRAME_STRIDE: u64 = 88u64
+priv const NUM_BONES: u64 = 17u64
 
 priv fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
 priv fn p(r: f32, h: f32) -> bloodshot.Profile3D { bloodshot.profile3d(r, h) }
@@ -45,6 +54,11 @@ priv fn parse_u64_default(opt: Option<str>, fallback: u64) -> u64 {
 
 priv fn env_str(key: str) -> Option<str> needs { std.sys.Env } {
     std.sys.Env.var(key)
+}
+
+priv fn unit_safe(a: bloodshot.V3) -> bloodshot.V3 {
+    let n = a.length()
+    if n > 1.0e-8 { a.mul(1.0 / n) } else { v(0.0, 1.0, 0.0) }
 }
 
 /// Build an orthonormal right-handed Transform3D with origin at `origin`, +Y along `axis_y`,
@@ -106,22 +120,28 @@ priv fn mesh_forearm() -> bloodshot.Mesh3D {
     ], 32)
 }
 
+/// Tailored woven fabric sleeve cuff along Y in [0, 1] with realistic folded hem thickness.
+priv fn mesh_sleeve_cuff() -> bloodshot.Mesh3D {
+    bloodshot.Mesh3D.lathe([
+        p(0.0, 0.04), p(0.80, 0.04), p(0.88, 0.005), p(0.96, 0.0),
+        p(1.04, 0.015), p(1.06, 0.06), p(1.08, 0.16), p(1.16, 0.38),
+        p(1.27, 0.68), p(1.38, 0.96), p(1.34, 1.00), p(0.0, 1.00)
+    ], 36)
+}
+
 /// Metallic pen tip / nib cone along Y in [0, 1] (tip apex strictly at y=0.0!).
 priv fn mesh_pen_tip(pen_type: u32) -> bloodshot.Mesh3D {
     if pen_type == 1u32 {
-        // Fountain pen tapered nib
         bloodshot.Mesh3D.lathe([
             p(0.0, 0.0), p(0.06, 0.04), p(0.18, 0.22), p(0.45, 0.55),
             p(0.78, 0.85), p(0.98, 1.0), p(0.0, 1.0)
         ], 28)
     } else if pen_type == 2u32 {
-        // Sharpened graphite pencil tip
         bloodshot.Mesh3D.lathe([
             p(0.0, 0.0), p(0.05, 0.03), p(0.28, 0.30), p(0.60, 0.65),
             p(0.96, 1.0), p(0.0, 1.0)
         ], 24)
     } else {
-        // Ballpoint precision metal tip + micro ball
         bloodshot.Mesh3D.lathe([
             p(0.0, 0.0), p(0.09, 0.04), p(0.10, 0.09), p(0.16, 0.18),
             p(0.32, 0.45), p(0.65, 0.78), p(0.98, 1.0), p(0.0, 1.0)
@@ -163,7 +183,6 @@ priv fn mesh_pen_cap() -> bloodshot.Mesh3D {
 }
 
 /// Build procedural paper texture (ruled / grid / blank) matching `document.py`.
-/// Note: on `Mesh3D.slab_segs` top face (+Y), `u` maps Z in [-D/2, +D/2] and `v` maps X in [-W/2, +W/2].
 priv fn build_paper_map(
     mut g: bloodshot.Geometry3D,
     paper_style: u32,
@@ -189,17 +208,14 @@ priv fn build_paper_map(
     let step_z = if line_spacing_m > 0.004 { line_spacing_m } else { 0.014 }
 
     for iy in 0..h {
-        // On slab top face, v runs from +X to -X -> flip so left margin rule sits on -X (left edge)
         let vf = (iy.to_f32() + 0.5) / h.to_f32()
         let x_m = (0.5 - vf) * paper_w
         for ix in 0..w {
-            // u along Z (column index in texture corresponds to U)
             let uf = (ix.to_f32() + 0.5) / w.to_f32()
             let z_m = (uf - 0.5) * paper_d
             let col = base_lin
 
             if paper_style == 1u32 {
-                // Ruled sheet
                 if z_m >= z_first - 0.0004 && z_m <= 0.5 * paper_d - 0.010 {
                     let rel = (z_m - z_first) / step_z
                     let nearest = std.f32.floor(rel + 0.5)
@@ -212,7 +228,6 @@ priv fn build_paper_map(
                     col = margin_lin
                 }
             } else if paper_style == 2u32 {
-                // 5 mm grid sheet
                 let rx = (x_m + 0.5 * paper_w) / 0.005
                 let rz = (z_m + 0.5 * paper_d) / 0.005
                 let dx = std.f32.abs(rx - std.f32.floor(rx + 0.5)) * 0.005
@@ -231,6 +246,466 @@ priv fn build_paper_map(
     tex.upload_srgb(mut g)?
 }
 
+// ── Continuous CC0 Hand Asset & Exact Dual-Quaternion Skinning (v2) ─────────
+
+priv struct HandAssetV2 {
+    num_verts: u64
+    num_welds: u64
+    ref_len: f32
+    ref_brd: f32
+    // 17 rest bone frames: origin, axis_x, axis_y, axis_z
+    rest_orig: Vec<bloodshot.V3>
+    rest_rx: Vec<bloodshot.V3>
+    rest_ry: Vec<bloodshot.V3>
+    rest_rz: Vec<bloodshot.V3>
+    // Per-vertex attributes
+    rest_pos: Vec<bloodshot.V3>
+    uvs: Vec<bloodshot.UV3D>
+    weld_ids: Vec<u32>
+    b_idx: Vec<u32>       // num_verts * 4
+    b_wt: Vec<f32>        // num_verts * 4
+    // Triangle index lists (right-handed CCW)
+    tris_fa: Vec<u32>
+    tris_hd: Vec<u32>
+    tris_nl: Vec<u32>
+}
+
+@derive(Copy)
+priv struct Quat { w: f32, x: f32, y: f32, z: f32 }
+
+priv fn q_mul(a: Quat, b: Quat) -> Quat {
+    Quat {
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+    }
+}
+
+/// Convert 3x3 right-handed rotation matrix with columns (c0, c1, c2) to unit quaternion (w >= 0).
+priv fn mat3_to_quat(c0: bloodshot.V3, c1: bloodshot.V3, c2: bloodshot.V3) -> Quat {
+    let tr = c0.x + c1.y + c2.z
+    let q = if tr > 0.0 {
+        let s = 2.0 * std.f32.sqrt(tr + 1.0)
+        Quat { w: 0.25 * s, x: (c1.z - c2.y) / s, y: (c2.x - c0.z) / s, z: (c0.y - c1.x) / s }
+    } else if c0.x > c1.y && c0.x > c2.z {
+        let s = 2.0 * std.f32.sqrt(std.num.max<f32>(1.0e-12, 1.0 + c0.x - c1.y - c2.z))
+        Quat { w: (c1.z - c2.y) / s, x: 0.25 * s, y: (c1.x + c0.y) / s, z: (c2.x + c0.z) / s }
+    } else if c1.y > c2.z {
+        let s = 2.0 * std.f32.sqrt(std.num.max<f32>(1.0e-12, 1.0 + c1.y - c0.x - c2.z))
+        Quat { w: (c2.x - c0.z) / s, x: (c1.x + c0.y) / s, y: 0.25 * s, z: (c2.y + c1.z) / s }
+    } else {
+        let s = 2.0 * std.f32.sqrt(std.num.max<f32>(1.0e-12, 1.0 + c2.z - c0.x - c1.y))
+        Quat { w: (c0.y - c1.x) / s, x: (c2.x + c0.z) / s, y: (c2.y + c1.z) / s, z: 0.25 * s }
+    }
+    let n = std.f32.sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z)
+    let inv = if n > 1.0e-12 { 1.0 / n } else { 1.0 }
+    let sgn = if q.w < 0.0 { -inv } else { inv }
+    Quat { w: q.w * sgn, x: q.x * sgn, y: q.y * sgn, z: q.z * sgn }
+}
+
+/// Matrix product R_pose @ R_rest^T where columns of R_pose are (px, py, pz) and columns of R_rest are (rx, ry, rz).
+/// Column k of (P * R^T) is px * rx_k + py * ry_k + pz * rz_k.
+priv fn mul_pose_rest_t(
+    px: bloodshot.V3, py: bloodshot.V3, pz: bloodshot.V3,
+    rx: bloodshot.V3, ry: bloodshot.V3, rz: bloodshot.V3
+) -> (bloodshot.V3, bloodshot.V3, bloodshot.V3) {
+    let c0 = px.mul(rx.x).add(py.mul(ry.x)).add(pz.mul(rz.x))
+    let c1 = px.mul(rx.y).add(py.mul(ry.y)).add(pz.mul(rz.y))
+    let c2 = px.mul(rx.z).add(py.mul(ry.z)).add(pz.mul(rz.z))
+    (c0, c1, c2)
+}
+
+priv fn mat3_mul_v3(c0: bloodshot.V3, c1: bloodshot.V3, c2: bloodshot.V3, a: bloodshot.V3) -> bloodshot.V3 {
+    c0.mul(a.x).add(c1.mul(a.y)).add(c2.mul(a.z))
+}
+
+priv fn load_hand_asset_v2(path: str) -> HandAssetV2 needs { std.sys.Fs } fails { bloodshot.Error } {
+    let raw = std.sys.Fs.read(path) catch {
+        e => fail bloodshot.Error { kind: .Io, detail: "failed to read hand asset '${path}': ${e}" }
+    }
+    if raw.len() < 64u64 {
+        fail bloodshot.Error { kind: .Cli, detail: "hand asset too small" }
+    }
+    let magic = std.bytes.load_u32_le(raw, 0u64)
+    if magic != HAND_ASSET_MAGIC {
+        fail bloodshot.Error { kind: .Cli, detail: "invalid hand asset magic" }
+    }
+    let num_verts = std.bytes.load_u32_le(raw, 8u64).to_u64()
+    let num_welds = std.bytes.load_u32_le(raw, 12u64).to_u64()
+    let num_bones = std.bytes.load_u32_le(raw, 16u64).to_u64()
+    let tf = std.bytes.load_u32_le(raw, 20u64).to_u64()
+    let th = std.bytes.load_u32_le(raw, 24u64).to_u64()
+    let tn = std.bytes.load_u32_le(raw, 28u64).to_u64()
+    let ref_len = load_f32(raw, 32u64)
+    let ref_brd = load_f32(raw, 36u64)
+
+    if num_bones != NUM_BONES {
+        fail bloodshot.Error { kind: .Cli, detail: "unexpected hand asset bone count" }
+    }
+
+    let off = 64u64
+    let rest_orig = Vec.with_capacity<bloodshot.V3>(NUM_BONES)
+    let rest_rx = Vec.with_capacity<bloodshot.V3>(NUM_BONES)
+    let rest_ry = Vec.with_capacity<bloodshot.V3>(NUM_BONES)
+    let rest_rz = Vec.with_capacity<bloodshot.V3>(NUM_BONES)
+    for _ in 0..NUM_BONES {
+        rest_orig.push(v(load_f32(raw, off), load_f32(raw, off + 4u64), load_f32(raw, off + 8u64)))
+        rest_rx.push(v(load_f32(raw, off + 12u64), load_f32(raw, off + 16u64), load_f32(raw, off + 20u64)))
+        rest_ry.push(v(load_f32(raw, off + 24u64), load_f32(raw, off + 28u64), load_f32(raw, off + 32u64)))
+        rest_rz.push(v(load_f32(raw, off + 36u64), load_f32(raw, off + 40u64), load_f32(raw, off + 44u64)))
+        off += 48u64
+    }
+
+    let rest_pos = Vec.with_capacity<bloodshot.V3>(num_verts)
+    let uvs = Vec.with_capacity<bloodshot.UV3D>(num_verts)
+    let weld_ids = Vec.with_capacity<u32>(num_verts)
+    for _ in 0..num_verts {
+        rest_pos.push(v(load_f32(raw, off), load_f32(raw, off + 4u64), load_f32(raw, off + 8u64)))
+        uvs.push(bloodshot.UV3D { u: load_f32(raw, off + 12u64), v: load_f32(raw, off + 16u64) })
+        // off + 20 is part_id (u32), off + 24 is weld_id (u32)
+        weld_ids.push(std.bytes.load_u32_le(raw, off + 24u64))
+        off += 28u64
+    }
+
+    let b_idx = Vec.with_capacity<u32>(num_verts * 4u64)
+    let b_wt = Vec.with_capacity<f32>(num_verts * 4u64)
+    for _ in 0..num_verts {
+        for s in 0..4u64 { b_idx.push(std.bytes.load_u32_le(raw, off + s * 4u64)) }
+        for s in 0..4u64 { b_wt.push(load_f32(raw, off + 16u64 + s * 4u64)) }
+        off += 32u64
+    }
+
+    let tris_fa = Vec.with_capacity<u32>(tf * 3u64)
+    for _ in 0..(tf * 3u64) { tris_fa.push(std.bytes.load_u32_le(raw, off)); off += 4u64 }
+    let tris_hd = Vec.with_capacity<u32>(th * 3u64)
+    for _ in 0..(th * 3u64) { tris_hd.push(std.bytes.load_u32_le(raw, off)); off += 4u64 }
+    let tris_nl = Vec.with_capacity<u32>(tn * 3u64)
+    for _ in 0..(tn * 3u64) { tris_nl.push(std.bytes.load_u32_le(raw, off)); off += 4u64 }
+
+    HandAssetV2 {
+        num_verts, num_welds, ref_len, ref_brd,
+        rest_orig, rest_rx, rest_ry, rest_rz,
+        rest_pos, uvs, weld_ids, b_idx, b_wt,
+        tris_fa, tris_hd, tris_nl,
+    }
+}
+
+priv fn flip_x_v3(a: bloodshot.V3, mirror: bool) -> bloodshot.V3 {
+    if mirror { v(-a.x, a.y, a.z) } else { a }
+}
+
+priv fn accumulate_welded_normals(
+    tris: [u32],
+    pos_out: [bloodshot.V3],
+    weld_ids: [u32],
+    left_handed: bool,
+    mut w_nrm: Vec<bloodshot.V3>
+) {
+    let nt = tris.len() / 3u64
+    for t in 0..nt {
+        let i0 = tris[t * 3u64].to_u64()
+        let i1 = if left_handed { tris[t * 3u64 + 2u64].to_u64() } else { tris[t * 3u64 + 1u64].to_u64() }
+        let i2 = if left_handed { tris[t * 3u64 + 1u64].to_u64() } else { tris[t * 3u64 + 2u64].to_u64() }
+        let fn_v = pos_out[i1].sub(pos_out[i0]).cross(pos_out[i2].sub(pos_out[i0]))
+        let w0 = weld_ids[i0].to_u64()
+        let w1 = weld_ids[i1].to_u64()
+        let w2 = weld_ids[i2].to_u64()
+        w_nrm[w0] = w_nrm[w0].add(fn_v)
+        w_nrm[w1] = w_nrm[w1].add(fn_v)
+        w_nrm[w2] = w_nrm[w2].add(fn_v)
+    }
+}
+
+/// Evaluate exact DQS + soft-tissue pen/paper contact conformity + welded normals for one fractional frame `f_pos`.
+/// Matches `src/handwriting_synth/hand_mesh.py:deform_hand_mesh` line-for-line!
+priv fn deform_hand_pose_v2(
+    asset: HandAssetV2,
+    frame_data: [f32],
+    num_frames: u64,
+    f_pos: f32,
+    pen_radius: f32,
+    pen_length: f32,
+    hand_length: f32,
+    hand_breadth: f32,
+    left_handed: bool
+) -> (Vec<bloodshot.V3>, Vec<bloodshot.V3>) {
+    // 1. Sample 22 landmarks + palm frame + pen pose in canonical right-hand space
+    let lms = Vec.with_capacity<bloodshot.V3>(22u64)
+    for j in 0..22u64 {
+        lms.push(flip_x_v3(sample_lm(frame_data, num_frames, f_pos, j), left_handed))
+    }
+    let pn_raw = flip_x_v3(sample_v3(frame_data, num_frames, f_pos, 82u64), left_handed)
+    let pr_raw = flip_x_v3(sample_v3(frame_data, num_frames, f_pos, 85u64), left_handed)
+    let tip_c = flip_x_v3(sample_v3(frame_data, num_frames, f_pos, 4u64), left_handed)
+    let ax_c = unit_safe(flip_x_v3(sample_v3(frame_data, num_frames, f_pos, 7u64), left_handed))
+
+    let x_p = unit_safe(pr_raw)
+    let y_p = unit_safe(pn_raw.sub(x_p.mul(pn_raw.dot(x_p))))
+    let z_p = unit_safe(x_p.cross(y_p))
+
+    // 2. Compute 17 orthonormal bone frames (origin, cx, cy, cz)
+    let p_orig = Vec.with_capacity<bloodshot.V3>(NUM_BONES)
+    let p_rx = Vec.with_capacity<bloodshot.V3>(NUM_BONES)
+    let p_ry = Vec.with_capacity<bloodshot.V3>(NUM_BONES)
+    let p_rz = Vec.with_capacity<bloodshot.V3>(NUM_BONES)
+
+    // Bone 0: FOREARM
+    let z_fa = unit_safe(lms[0].sub(lms[21]))
+    let x_fa = unit_safe(x_p.sub(z_fa.mul(x_p.dot(z_fa))))
+    let y_fa = unit_safe(z_fa.cross(x_fa))
+    p_orig.push(lms[0]); p_rx.push(x_fa); p_ry.push(y_fa); p_rz.push(z_fa)
+
+    // Bone 1: PALM
+    p_orig.push(lms[0]); p_rx.push(x_p); p_ry.push(y_p); p_rz.push(z_p)
+
+    // Bones 2..4: THUMB — progressive physiological opposition pronation matching hand_mesh.py
+    let t0 = lms[1]; let t1 = lms[2]; let t2 = lms[3]; let t3 = lms[4]
+    let th_dors = [
+        unit_safe(x_p.mul(0.95).add(y_p.mul(0.18)).sub(z_p.mul(0.16))),
+        unit_safe(x_p.mul(0.92).sub(y_p.mul(0.28)).sub(z_p.mul(0.16))),
+        unit_safe(x_p.mul(0.86).sub(y_p.mul(0.48)).sub(z_p.mul(0.15)))
+    ]
+    let th_pts = [t0, t1, t2, t3]
+    for k in 0..3u64 {
+        let pa = th_pts[k]; let pb = th_pts[k + 1u64]
+        let zb = unit_safe(pb.sub(pa))
+        let dk = th_dors[k]
+        let yb = unit_safe(dk.sub(zb.mul(dk.dot(zb))))
+        let xb = unit_safe(yb.cross(zb))
+        p_orig.push(pa); p_rx.push(xb); p_ry.push(yb); p_rz.push(zb)
+    }
+
+    // Bones 5..16: FINGERS II-V
+    for fi in 0..4u64 {
+        let bj = 5u64 + fi * 4u64
+        let q0 = lms[bj]; let q1 = lms[bj + 1u64]; let q2 = lms[bj + 2u64]; let q3 = lms[bj + 3u64]
+        let u0 = unit_safe(q1.sub(q0))
+        let u1 = unit_safe(q2.sub(q1))
+        let u2 = unit_safe(q3.sub(q2))
+        let c_hinge = u0.cross(u1).add(u1.cross(u2).mul(0.6))
+        let cn = c_hinge.length()
+        let x_fb = unit_safe(x_p.sub(u0.mul(x_p.dot(u0))))
+        let x_f = if cn > 0.08 {
+            let xh0 = c_hinge.mul(1.0 / cn)
+            let xh = if xh0.dot(x_fb) < 0.0 { xh0.mul(-1.0) } else { xh0 }
+            let wh = ui.clamp01((cn - 0.08) / 0.22) * 0.85
+            unit_safe(x_fb.mul(1.0 - wh).add(xh.mul(wh)))
+        } else {
+            x_fb
+        }
+        let f_pts = [q0, q1, q2, q3]
+        for k in 0..3u64 {
+            let pa = f_pts[k]; let pb = f_pts[k + 1u64]
+            let zb = unit_safe(pb.sub(pa))
+            let xb = unit_safe(x_f.sub(zb.mul(x_f.dot(zb))))
+            let yb = unit_safe(zb.cross(xb))
+            p_orig.push(pa); p_rx.push(xb); p_ry.push(yb); p_rz.push(zb)
+        }
+    }
+
+    // 3. Build 17 unit dual quaternions (qr, qd) + bone midpoints for pen-contact fallback
+    let sx = hand_breadth / asset.ref_brd
+    let sy = hand_length / asset.ref_len
+    let sz = hand_length / asset.ref_len
+
+    let qrs = Vec.with_capacity<Quat>(NUM_BONES)
+    let qds = Vec.with_capacity<Quat>(NUM_BONES)
+    for b in 0..NUM_BONES {
+        let or_raw = asset.rest_orig[b]
+        let o_rest_s = v(or_raw.x * sx, or_raw.y * sy, or_raw.z * sz)
+        let (c0, c1, c2) = mul_pose_rest_t(
+            p_rx[b], p_ry[b], p_rz[b],
+            asset.rest_rx[b], asset.rest_ry[b], asset.rest_rz[b]
+        )
+        let t_rel = p_orig[b].sub(mat3_mul_v3(c0, c1, c2, o_rest_s))
+        let qr = mat3_to_quat(c0, c1, c2)
+        let qt = Quat { w: 0.0, x: t_rel.x, y: t_rel.y, z: t_rel.z }
+        let qd0 = q_mul(qt, qr)
+        qrs.push(qr)
+        qds.push(Quat { w: 0.5 * qd0.w, x: 0.5 * qd0.x, y: 0.5 * qd0.y, z: 0.5 * qd0.z })
+    }
+
+    let bone_mids = Vec.with_capacity<bloodshot.V3>(NUM_BONES)
+    bone_mids.push(lms[0].lerp(lms[21], 0.5))
+    bone_mids.push(lms[0].lerp(lms[9], 0.5).sub(unit_safe(pn_raw).mul(0.018)))
+    for d in 0..5u64 {
+        let base_j = 1u64 + d * 4u64
+        bone_mids.push(lms[base_j].lerp(lms[base_j + 1u64], 0.5))
+        bone_mids.push(lms[base_j + 1u64].lerp(lms[base_j + 2u64], 0.5))
+        bone_mids.push(lms[base_j + 2u64].lerp(lms[base_j + 3u64], 0.5))
+    }
+
+    // 4. Evaluate DQS + analytic pen/paper soft-tissue contact conformity per vertex
+    let nv = asset.num_verts
+    let pos_out = Vec.with_capacity<bloodshot.V3>(nv)
+    for i in 0..nv {
+        let p0_raw = asset.rest_pos[i]
+        let p0 = v(p0_raw.x * sx, p0_raw.y * sy, p0_raw.z * sz)
+
+        let base = i * 4u64
+        let bi0 = asset.b_idx[base].to_u64()
+        let w0 = asset.b_wt[base]
+        let qr0 = qrs[bi0]
+        let qd0 = qds[bi0]
+
+        let br_w = w0 * qr0.w; let br_x = w0 * qr0.x; let br_y = w0 * qr0.y; let br_z = w0 * qr0.z
+        let bd_w = w0 * qd0.w; let bd_x = w0 * qd0.x; let bd_y = w0 * qd0.y; let bd_z = w0 * qd0.z
+
+        for s in 1..4u64 {
+            let ws = asset.b_wt[base + s]
+            if ws <= 0.0 { continue }
+            let bis = asset.b_idx[base + s].to_u64()
+            let qrs_i = qrs[bis]
+            let qds_i = qds[bis]
+            let dot_q = qr0.w * qrs_i.w + qr0.x * qrs_i.x + qr0.y * qrs_i.y + qr0.z * qrs_i.z
+            let eff = if dot_q < 0.0 { -ws } else { ws }
+            br_w += eff * qrs_i.w; br_x += eff * qrs_i.x; br_y += eff * qrs_i.y; br_z += eff * qrs_i.z
+            bd_w += eff * qds_i.w; bd_x += eff * qds_i.x; bd_y += eff * qds_i.y; bd_z += eff * qds_i.z
+        }
+
+        let len_r = std.f32.sqrt(br_w * br_w + br_x * br_x + br_y * br_y + br_z * br_z)
+        let inv_r = if len_r > 1.0e-12 { 1.0 / len_r } else { 1.0 }
+        br_w *= inv_r; br_x *= inv_r; br_y *= inv_r; br_z *= inv_r
+        bd_w *= inv_r; bd_x *= inv_r; bd_y *= inv_r; bd_z *= inv_r
+        let d_rd = br_w * bd_w + br_x * bd_x + br_y * bd_y + br_z * bd_z
+        bd_w -= d_rd * br_w; bd_x -= d_rd * br_x; bd_y -= d_rd * br_y; bd_z -= d_rd * br_z
+
+        let rv = v(br_x, br_y, br_z)
+        let dv = v(bd_x, bd_y, bd_z)
+        let t_vec = dv.mul(br_w).sub(rv.mul(bd_w)).add(rv.cross(dv)).mul(2.0)
+        let p_rot = p0.add(rv.cross(rv.cross(p0).add(p0.mul(br_w))).mul(2.0))
+        let pw = p_rot.add(t_vec)
+
+        // Pen barrel soft-tissue contact conformity
+        let rel_pen = pw.sub(tip_c)
+        let s_al = rel_pen.dot(ax_c)
+        if s_al >= 0.006 && s_al <= pen_length - 0.003 {
+            let proj = tip_c.add(ax_c.mul(s_al))
+            let radial = pw.sub(proj)
+            let r_dist = radial.length()
+            let r_loc = if s_al < 0.0085 {
+                pen_radius * 0.46 * ui.clamp01(s_al / 0.0085)
+            } else if s_al < 0.0225 {
+                pen_radius * (0.46 + 0.56 * (s_al - 0.0085) / 0.014)
+            } else {
+                pen_radius * 1.06
+            }
+            let r_clear = r_loc + 0.00022
+            if r_dist < r_clear {
+                let b_mid = bone_mids[bi0]
+                let b_rel0 = b_mid.sub(proj)
+                let b_rel = b_rel0.sub(ax_c.mul(b_rel0.dot(ax_c)))
+                let b_dir = unit_safe(b_rel)
+                let r_dir = if r_dist > 1.0e-7 { radial.mul(1.0 / r_dist) } else { b_dir }
+                let out_dir = if r_dir.dot(b_dir) > 0.25 {
+                    unit_safe(r_dir.mul(0.70).add(b_dir.mul(0.30)))
+                } else {
+                    b_dir
+                }
+                pw = proj.add(out_dir.mul(r_clear))
+            }
+        }
+
+        // Paper plane soft-tissue cushion floor (y >= 0.00020 m strictly)
+        let y_floor = 0.00020f32
+        let y_soft = 0.00220f32
+        if pw.y < y_soft {
+            let tc = std.num.min<f32>(2.0, std.num.max<f32>(0.0, (y_soft - pw.y) / (y_soft - y_floor)))
+            let rem = std.num.max<f32>(0.0, 1.0 - 0.5 * tc)
+            let lifted = y_floor + 0.00035 * rem * rem
+            let ny_v = if pw.y > lifted { pw.y } else { lifted }
+            pw = v(pw.x, if ny_v < y_floor { y_floor } else { ny_v }, pw.z)
+        }
+
+        pos_out.push(if left_handed { v(-pw.x, pw.y, pw.z) } else { pw })
+    }
+
+    // 5. Accumulate smooth welded vertex normals across forearm + hand + nails
+    let nw = asset.num_welds
+    let w_nrm = Vec.with_capacity<bloodshot.V3>(nw)
+    for _ in 0..nw { w_nrm.push(v(0.0, 0.0, 0.0)) }
+
+    accumulate_welded_normals(asset.tris_fa.view_of(), pos_out.view_of(), asset.weld_ids.view_of(), left_handed, mut w_nrm)
+    accumulate_welded_normals(asset.tris_hd.view_of(), pos_out.view_of(), asset.weld_ids.view_of(), left_handed, mut w_nrm)
+    accumulate_welded_normals(asset.tris_nl.view_of(), pos_out.view_of(), asset.weld_ids.view_of(), left_handed, mut w_nrm)
+
+    for j in 0..nw { w_nrm[j] = unit_safe(w_nrm[j]) }
+
+    let nrm_out = Vec.with_capacity<bloodshot.V3>(nv)
+    for i in 0..nv {
+        nrm_out.push(w_nrm[asset.weld_ids[i].to_u64()])
+    }
+    (pos_out, nrm_out)
+}
+
+/// Extract a compact submesh (subset of triangles referencing only used vertices) for Geometry3D upload.
+priv fn build_submesh_v2(
+    asset: HandAssetV2,
+    tris: [u32],
+    pos0: [bloodshot.V3],
+    nrm0: [bloodshot.V3],
+    pos1: [bloodshot.V3],
+    nrm1: [bloodshot.V3],
+    two_pose: bool,
+    left_handed: bool,
+    mut g: bloodshot.Geometry3D
+) -> bloodshot.MeshId fails { bloodshot.Error } {
+    let nv = asset.num_verts
+    let remap = Vec.with_capacity<u32>(nv)
+    for _ in 0..nv { remap.push(0xFFFF_FFFFu32) }
+
+    let sub_p0: Vec<bloodshot.V3> = []
+    let sub_n0: Vec<bloodshot.V3> = []
+    let sub_uv: Vec<bloodshot.UV3D> = []
+    let sub_p1: Vec<bloodshot.V3> = []
+    let sub_n1: Vec<bloodshot.V3> = []
+    let nt = tris.len() / 3u64
+    let sub_idx = Vec.with_capacity<u32>(nt * 3u64)
+
+    for t in 0..nt {
+        let a = tris[t * 3u64].to_u64()
+        let b = if left_handed { tris[t * 3u64 + 2u64].to_u64() } else { tris[t * 3u64 + 1u64].to_u64() }
+        let c = if left_handed { tris[t * 3u64 + 1u64].to_u64() } else { tris[t * 3u64 + 2u64].to_u64() }
+        let corner = [a, b, c]
+        for k in 0..3u64 {
+            let vi = corner[k]
+            let mapped = remap[vi]
+            if mapped == 0xFFFF_FFFFu32 {
+                let nid = sub_p0.len().to_u32()
+                remap[vi] = nid
+                sub_p0.push(pos0[vi])
+                sub_n0.push(nrm0[vi])
+                sub_uv.push(asset.uvs[vi])
+                if two_pose {
+                    sub_p1.push(pos1[vi])
+                    sub_n1.push(nrm1[vi])
+                }
+                sub_idx.push(nid)
+            } else {
+                sub_idx.push(mapped)
+            }
+        }
+    }
+
+    let open_mesh = bloodshot.Mesh3D {
+        positions: move sub_p0,
+        normals: move sub_n0,
+        uvs: move sub_uv,
+        indices: move sub_idx,
+    }
+    if two_pose {
+        g.shutter_mesh(move open_mesh, sub_p1.view_of(), sub_n1.view_of())?
+    } else {
+        g.add(move open_mesh)
+    }
+}
+
+priv fn load_png_map(mut g: bloodshot.Geometry3D, path: str) -> bloodshot.Map3D needs { bloodshot.Host } fails { bloodshot.Error } {
+    let im = bloodshot.decode_image_rgba(path)?
+    g.image(im.width, im.height, im.rgba.view_of())?
+}
+
 // ── Loaded Timeline & Rig State ─────────────────────────────────────────────
 
 pub struct StudioRig {
@@ -243,6 +718,8 @@ pub struct StudioRig {
     aov_mode: bool
     ink_visible: bool
     left_handed: bool
+    hand_v2: bool
+    use_hdri: bool
     pen_type: u32
     paper_style: u32
     spp: u32
@@ -255,6 +732,7 @@ pub struct StudioRig {
     pen_length: f32
     pen_radius: f32
     hand_length: f32
+    hand_breadth: f32
 
     skin_lin: bloodshot.V3
     ink_lin: bloodshot.V3
@@ -268,7 +746,7 @@ pub struct StudioRig {
     frame_data: Vec<f32>    // num_frames * 88
     ink_data: Vec<f32>      // num_ink * 8
 
-    // Mesh & map handles
+    // Static / v1 mesh & map handles
     m_desk: bloodshot.MeshId
     m_paper: bloodshot.MeshId
     m_pen_tip: bloodshot.MeshId
@@ -279,6 +757,7 @@ pub struct StudioRig {
     m_phalanx: bloodshot.MeshId
     m_sphere: bloodshot.MeshId
     m_forearm: bloodshot.MeshId
+    m_sleeve_v2: bloodshot.MeshId
     m_palm_box: bloodshot.MeshId
     m_nail: bloodshot.MeshId
     m_ink_seg: bloodshot.MeshId
@@ -286,6 +765,19 @@ pub struct StudioRig {
     m_occ_cyl: bloodshot.MeshId
     m_card: bloodshot.MeshId
     paper_map: bloodshot.Map3D
+
+    // Skinned v2 per-frame meshes & regional PBR maps
+    v2_f_start: u64
+    v2_f_end: u64
+    v2_forearm: Vec<bloodshot.MeshId>
+    v2_hand: Vec<bloodshot.MeshId>
+    v2_nails: Vec<bloodshot.MeshId>
+    skin_alb_map: bloodshot.Map3D
+    skin_rgh_map: bloodshot.Map3D
+    skin_nrm_map: bloodshot.Map3D
+    skin_ao_map: bloodshot.Map3D
+    nail_alb_map: bloodshot.Map3D
+    hdri_map: bloodshot.Map3D
 }
 
 priv fn frame_v3(buf: [f32], f_idx: u64, word_off: u64) -> bloodshot.V3 {
@@ -370,6 +862,18 @@ impl bloodshot.Painter for StudioRig {
 
             let (cam, exposure) = build_camera(r, r.aov_mode)
             let beauty_key = (r.sample_seed * 997u64 + sample.frame) % 16777215u64
+            let env_dome = if !r.aov_mode && r.use_hdri && r.hdri_map.index > 0u32 {
+                bloodshot.Environment3D {
+                    image: r.hdri_map,
+                    linear_filter: false,
+                    strength: 0.36,
+                    rotation: 0.65,
+                    probability: 0.25,
+                }
+            } else {
+                bloodshot.Environment3D {}
+            }
+
             let trace = if r.aov_mode {
                 bloodshot.Trace3D {
                     spp: 1u32,
@@ -386,8 +890,10 @@ impl bloodshot.Painter for StudioRig {
                     bounces: r.bounces,
                     sample_key: .Some(beauty_key),
                     denoise_passes: r.denoise_passes,
-                    coverage_filter: 0.55,
-                    environment: v(0.065, 0.072, 0.082),
+                    coverage_filter: if r.hand_v2 { 0.75 } else { 0.55 },
+                    filter_glossy: if r.hand_v2 { 0.8 } else { 0.0 },
+                    environment: if r.use_hdri { v(0.0, 0.0, 0.0) } else { v(0.065, 0.072, 0.082) },
+                    hdri: env_dome,
                     exposure: exposure,
                 }
             }
@@ -422,17 +928,13 @@ impl bloodshot.Painter for StudioRig {
                 texture_scale: 42.0,
             }
             let mat_tip = if r.pen_type == 2u32 {
-                // Graphite cone
                 bloodshot.Material3D { albedo: srgb_v3(0.22, 0.22, 0.24), roughness: 0.44, metallic: 0.18 }
             } else if r.pen_type == 1u32 {
-                // Gold-plated fountain nib
                 bloodshot.Material3D { albedo: srgb_v3(0.86, 0.72, 0.36), roughness: 0.20, metallic: 0.95 }
             } else {
-                // Chrome steel ballpoint tip
                 bloodshot.Material3D { albedo: srgb_v3(0.82, 0.84, 0.87), roughness: 0.22, metallic: 0.92 }
             }
             let mat_cone = if r.pen_type == 2u32 {
-                // Cedar shaved wood cone
                 bloodshot.Material3D { albedo: srgb_v3(0.76, 0.58, 0.39), roughness: 0.72 }
             } else {
                 bloodshot.Material3D { albedo: srgb_v3(0.78, 0.80, 0.84), roughness: 0.24, metallic: 0.88 }
@@ -454,23 +956,68 @@ impl bloodshot.Painter for StudioRig {
             } else {
                 bloodshot.Material3D { albedo: srgb_v3(0.84, 0.85, 0.88), roughness: 0.18, metallic: 0.94 }
             }
-            // Human skin with clean Christensen-Burley subsurface scattering
-            let mat_skin = bloodshot.Material3D {
-                albedo: r.skin_lin,
-                roughness: 0.54,
-                base_ior: 1.40,
-                subsurface: if r.aov_mode { 0.0 } else { 0.0005 },
-                subsurface_radius: if r.aov_mode { v(0.0, 0.0, 0.0) } else { v(0.0016, 0.0007, 0.0004) },
-                clearcoat: 0.04,
-                coat_roughness: 0.45,
+
+            // Skin & Nail materials:
+            // NOTE: In Bloodshot's WGSL/CPU shader (`texture.wgsl.inc:423-426`, `surface.c:558-560`),
+            // `d = (mm > 0 ? mm : 1) * subsurface_radius`. Setting `subsurface = 0.0` with
+            // `subsurface_radius = (0.0032, 0.0011, 0.00055)` specifies true millimeter-scale
+            // human dermis mean free paths directly in world meters!
+            let mat_skin = if r.hand_v2 {
+                bloodshot.Material3D {
+                    albedo: r.skin_lin,
+                    albedo_map: r.skin_alb_map,
+                    normal_map: r.skin_nrm_map,
+                    normal_strength: 1.05,
+                    roughness: 0.46,
+                    roughness_map: r.skin_rgh_map,
+                    ao_map: r.skin_ao_map,
+                    ao_strength: 0.72,
+                    base_ior: 1.40,
+                    diffuse_roughness: 0.30,
+                    subsurface: 0.0,
+                    subsurface_radius: if r.aov_mode { v(0.0, 0.0, 0.0) } else { v(0.0018, 0.00095, 0.00060) },
+                    clearcoat: 0.10,
+                    coat_roughness: 0.36,
+                    fuzz_weight: 0.05,
+                    fuzz_roughness: 0.55,
+                    fuzz_color: r.skin_lin,
+                }
+            } else {
+                bloodshot.Material3D {
+                    albedo: r.skin_lin,
+                    roughness: 0.54,
+                    base_ior: 1.40,
+                    subsurface: if r.aov_mode { 0.0 } else { 0.0005 },
+                    subsurface_radius: if r.aov_mode { v(0.0, 0.0, 0.0) } else { v(0.0016, 0.0007, 0.0004) },
+                    clearcoat: 0.04,
+                    coat_roughness: 0.45,
+                }
             }
-            let mat_nail = bloodshot.Material3D {
-                albedo: srgb_v3(0.86, 0.74, 0.69),
-                roughness: 0.24,
-                base_ior: 1.46,
-                clearcoat: 0.35,
-                coat_roughness: 0.16,
+
+            let mat_nail = if r.hand_v2 {
+                // Harmonize nail bed subtly with writer skin tone while keeping natural rosy bed + pale lunula + ivory free edge
+                let skin_luma = 0.2126 * r.skin_lin.x + 0.7152 * r.skin_lin.y + 0.0722 * r.skin_lin.z
+                let tone_s = ui.clamp01(0.80 + 0.52 * skin_luma)
+                bloodshot.Material3D {
+                    albedo: v(tone_s, tone_s * 0.99, tone_s * 0.97),
+                    albedo_map: r.nail_alb_map,
+                    roughness: 0.15,
+                    base_ior: 1.52,
+                    subsurface: 0.0,
+                    subsurface_radius: if r.aov_mode { v(0.0, 0.0, 0.0) } else { v(0.0014, 0.0007, 0.00035) },
+                    clearcoat: 0.65,
+                    coat_roughness: 0.08,
+                }
+            } else {
+                bloodshot.Material3D {
+                    albedo: srgb_v3(0.86, 0.74, 0.69),
+                    roughness: 0.24,
+                    base_ior: 1.46,
+                    clearcoat: 0.35,
+                    coat_roughness: 0.16,
+                }
             }
+
             let mat_sleeve = bloodshot.Material3D {
                 albedo: r.sleeve_lin,
                 roughness: 0.86,
@@ -525,138 +1072,157 @@ impl bloodshot.Painter for StudioRig {
                 basis_y_scaled(p_cap0, ax0, rt0, pr * 0.96, cap_len, pr * 0.96),
                 basis_y_scaled(p_cap1, ax1, rt1, pr * 0.96, cap_len, pr * 0.96), mat_cap)
 
-            // ── Draws 7..8: Forearm & Sleeve Cuff ───────────────────────────
             let wr0 = sample_lm(r.frame_data, r.num_frames, f_open, 0u64)
             let wr1 = sample_lm(r.frame_data, r.num_frames, f_close, 0u64)
             let fa0 = sample_lm(r.frame_data, r.num_frames, f_open, 21u64)
             let fa1 = sample_lm(r.frame_data, r.num_frames, f_close, 21u64)
 
-            let cuff_start0 = wr0.lerp(fa0, 0.24)
-            let cuff_start1 = wr1.lerp(fa1, 0.24)
-            emit_obj(mut stage.scene3d, r.aov_mode, r.m_forearm,
-                segment_xf(wr0, fa0, pr0, 0.022 * h_scale, 0.017 * h_scale),
-                segment_xf(wr1, fa1, pr1, 0.022 * h_scale, 0.017 * h_scale), mat_skin.clone())
-            emit_obj(mut stage.scene3d, r.aov_mode, r.m_forearm,
-                segment_xf(cuff_start0, fa0, pr0, 0.029 * h_scale, 0.024 * h_scale),
-                segment_xf(cuff_start1, fa1, pr1, 0.029 * h_scale, 0.024 * h_scale), mat_sleeve)
+            if r.hand_v2 {
+                // ── Draws 7..10: Continuous CC0 DQS Forearm + Sleeve + Hand + Nails ─
+                let f_raw = std.f32.floor(f_open + 0.5).to_u64()
+                let f_clamped = if f_raw < r.v2_f_start {
+                    r.v2_f_start
+                } else if f_raw > r.v2_f_end {
+                    r.v2_f_end
+                } else {
+                    f_raw
+                }
+                let slot = f_clamped - r.v2_f_start
+                let id_xf = bloodshot.Transform3D {}
 
-            // ── Draws 9..13: Sculpted Anatomical Palm (5 components) ────────
-            let th_cmc0 = sample_lm(r.frame_data, r.num_frames, f_open, 1u64)
-            let th_cmc1 = sample_lm(r.frame_data, r.num_frames, f_close, 1u64)
-            let th_mcp0 = sample_lm(r.frame_data, r.num_frames, f_open, 2u64)
-            let th_mcp1 = sample_lm(r.frame_data, r.num_frames, f_close, 2u64)
-            let ix_mcp0 = sample_lm(r.frame_data, r.num_frames, f_open, 5u64)
-            let ix_mcp1 = sample_lm(r.frame_data, r.num_frames, f_close, 5u64)
-            let md_mcp0 = sample_lm(r.frame_data, r.num_frames, f_open, 9u64)
-            let md_mcp1 = sample_lm(r.frame_data, r.num_frames, f_close, 9u64)
-            let pk_mcp0 = sample_lm(r.frame_data, r.num_frames, f_open, 17u64)
-            let pk_mcp1 = sample_lm(r.frame_data, r.num_frames, f_close, 17u64)
+                // Draw 7: Continuous forearm skin (semantic class 7 = forearm)
+                stage.scene3d.instance(r.v2_forearm[slot], id_xf, mat_skin.clone())
 
-            // 9: Wrist carpal bridge (compact, smooth blend into forearm)
-            let mcp_mid0 = ix_mcp0.lerp(pk_mcp0, 0.54)
-            let mcp_mid1 = ix_mcp1.lerp(pk_mcp1, 0.54)
-            let dist0 = mcp_mid0.sub(wr0).unit()
-            let dist1 = mcp_mid1.sub(wr1).unit()
-            emit_obj(mut stage.scene3d, r.aov_mode, r.m_sphere,
-                ellipsoid_xf(wr0.lerp(mcp_mid0, 0.10), pn0, pr0, 0.023 * h_scale, 0.014 * h_scale, 0.020 * h_scale),
-                ellipsoid_xf(wr1.lerp(mcp_mid1, 0.10), pn1, pr1, 0.023 * h_scale, 0.014 * h_scale, 0.020 * h_scale),
-                mat_skin.clone())
+                // Draw 8: Tailored woven sleeve cuff (semantic class 7 = forearm)
+                // Hem sits cleanly at 0.16 along wrist->forearm (~29 mm proximal to wrist joint),
+                // matching the forearm_skin semantic split plane so 100% of exposed wrist+hand skin is seamless!
+                let cuff0 = wr0.lerp(fa0, 0.16)
+                let cuff1 = wr1.lerp(fa1, 0.16)
+                let b_scale = r.hand_breadth / 0.083
+                emit_obj(mut stage.scene3d, r.aov_mode, r.m_sleeve_v2,
+                    segment_xf(cuff0, fa0, pr0, 0.0275 * b_scale, 0.0225 * h_scale),
+                    segment_xf(cuff1, fa1, pr1, 0.0275 * b_scale, 0.0225 * h_scale), mat_sleeve)
 
-            // 10: Main sculpted metacarpal palm core (recessed slightly palmarly so pen rests cleanly on top of web space)
-            let palm_c0 = wr0.lerp(mcp_mid0, 0.54).sub(pn0.mul(0.003 * h_scale))
-            let palm_c1 = wr1.lerp(mcp_mid1, 0.54).sub(pn1.mul(0.003 * h_scale))
-            let palm_len0 = mcp_mid0.sub(wr0).length()
-            let palm_len1 = mcp_mid1.sub(wr1).length()
-            let palm_w0 = ix_mcp0.sub(pk_mcp0).length() + 0.009 * h_scale
-            let palm_w1 = ix_mcp1.sub(pk_mcp1).length() + 0.009 * h_scale
-            emit_obj(mut stage.scene3d, r.aov_mode, r.m_palm_box,
-                basis_y_scaled(palm_c0, pn0, ix_mcp0.sub(pk_mcp0), palm_w0, 0.018 * h_scale, palm_len0 * 0.86),
-                basis_y_scaled(palm_c1, pn1, ix_mcp1.sub(pk_mcp1), palm_w1, 0.018 * h_scale, palm_len1 * 0.86),
-                mat_skin.clone())
+                // Draw 9: Continuous hand skin seamlessly welded at wrist (semantic class 6 = hand)
+                stage.scene3d.instance(r.v2_hand[slot], id_xf, mat_skin.clone())
 
-            // 11: Dorsal metacarpal knuckle bridge (Index MCP -> Pinky MCP)
-            emit_obj(mut stage.scene3d, r.aov_mode, r.m_phalanx,
-                segment_xf(ix_mcp0, pk_mcp0, pn0, 0.0095 * h_scale, 0.0095 * h_scale),
-                segment_xf(ix_mcp1, pk_mcp1, pn1, 0.0095 * h_scale, 0.0095 * h_scale),
-                mat_skin.clone())
+                // Draw 10: Sculpted dorsal fingernails (semantic class 6 = hand)
+                stage.scene3d.instance(r.v2_nails[slot], id_xf, mat_nail)
+            } else {
+                // ── Legacy articulated_v1 path (Draws 7..53, 100% preserved!) ─
+                let cuff_start0 = wr0.lerp(fa0, 0.24)
+                let cuff_start1 = wr1.lerp(fa1, 0.24)
+                emit_obj(mut stage.scene3d, r.aov_mode, r.m_forearm,
+                    segment_xf(wr0, fa0, pr0, 0.022 * h_scale, 0.017 * h_scale),
+                    segment_xf(wr1, fa1, pr1, 0.022 * h_scale, 0.017 * h_scale), mat_skin.clone())
+                emit_obj(mut stage.scene3d, r.aov_mode, r.m_forearm,
+                    segment_xf(cuff_start0, fa0, pr0, 0.029 * h_scale, 0.024 * h_scale),
+                    segment_xf(cuff_start1, fa1, pr1, 0.029 * h_scale, 0.024 * h_scale), mat_sleeve)
 
-            // 12: Thenar eminence pad (fleshy thumb muscle belly, tucked palmarly clear of pen tail)
-            let thenar0 = wr0.lerp(th_mcp0, 0.48).sub(pn0.mul(0.009 * h_scale))
-            let thenar1 = wr1.lerp(th_mcp1, 0.48).sub(pn1.mul(0.009 * h_scale))
-            emit_obj(mut stage.scene3d, r.aov_mode, r.m_sphere,
-                ellipsoid_xf(thenar0, th_mcp0.sub(th_cmc0), pn0, 0.013 * h_scale, 0.021 * h_scale, 0.012 * h_scale),
-                ellipsoid_xf(thenar1, th_mcp1.sub(th_cmc1), pn1, 0.013 * h_scale, 0.021 * h_scale, 0.012 * h_scale),
-                mat_skin.clone())
+                let th_cmc0 = sample_lm(r.frame_data, r.num_frames, f_open, 1u64)
+                let th_cmc1 = sample_lm(r.frame_data, r.num_frames, f_close, 1u64)
+                let th_mcp0 = sample_lm(r.frame_data, r.num_frames, f_open, 2u64)
+                let th_mcp1 = sample_lm(r.frame_data, r.num_frames, f_close, 2u64)
+                let ix_mcp0 = sample_lm(r.frame_data, r.num_frames, f_open, 5u64)
+                let ix_mcp1 = sample_lm(r.frame_data, r.num_frames, f_close, 5u64)
+                let pk_mcp0 = sample_lm(r.frame_data, r.num_frames, f_open, 17u64)
+                let pk_mcp1 = sample_lm(r.frame_data, r.num_frames, f_close, 17u64)
 
-            // 13: Hypothenar ulnar heel cushion
-            let hypo0 = wr0.lerp(pk_mcp0, 0.45).sub(pn0.mul(0.005 * h_scale))
-            let hypo1 = wr1.lerp(pk_mcp1, 0.45).sub(pn1.mul(0.005 * h_scale))
-            emit_obj(mut stage.scene3d, r.aov_mode, r.m_sphere,
-                ellipsoid_xf(hypo0, dist0, pn0, 0.012 * h_scale, 0.024 * h_scale, 0.013 * h_scale),
-                ellipsoid_xf(hypo1, dist1, pn1, 0.012 * h_scale, 0.024 * h_scale, 0.013 * h_scale),
-                mat_skin.clone())
+                let mcp_mid0 = ix_mcp0.lerp(pk_mcp0, 0.54)
+                let mcp_mid1 = ix_mcp1.lerp(pk_mcp1, 0.54)
+                let dist0 = mcp_mid0.sub(wr0).unit()
+                let dist1 = mcp_mid1.sub(wr1).unit()
+                emit_obj(mut stage.scene3d, r.aov_mode, r.m_sphere,
+                    ellipsoid_xf(wr0.lerp(mcp_mid0, 0.10), pn0, pr0, 0.023 * h_scale, 0.014 * h_scale, 0.020 * h_scale),
+                    ellipsoid_xf(wr1.lerp(mcp_mid1, 0.10), pn1, pr1, 0.023 * h_scale, 0.014 * h_scale, 0.020 * h_scale),
+                    mat_skin.clone())
 
-            // ── Draws 14..53: 5 Digits x 8 parts = 40 instances ─────────────
-            // Per digit: 3 phalanges, 3 knuckle spheres, 1 fingertip dome, 1 fingernail plate
-            let r_base = [0.0108f32, 0.0086f32, 0.0089f32, 0.0082f32, 0.0072f32]
-            for d in 0..5u64 {
-                let i0 = 1u64 + d * 4u64
-                let a0 = sample_lm(r.frame_data, r.num_frames, f_open, i0)
-                let a1 = sample_lm(r.frame_data, r.num_frames, f_open, i0 + 1u64)
-                let a2 = sample_lm(r.frame_data, r.num_frames, f_open, i0 + 2u64)
-                let a3 = sample_lm(r.frame_data, r.num_frames, f_open, i0 + 3u64)
+                let palm_c0 = wr0.lerp(mcp_mid0, 0.54).sub(pn0.mul(0.003 * h_scale))
+                let palm_c1 = wr1.lerp(mcp_mid1, 0.54).sub(pn1.mul(0.003 * h_scale))
+                let palm_len0 = mcp_mid0.sub(wr0).length()
+                let palm_len1 = mcp_mid1.sub(wr1).length()
+                let palm_w0 = ix_mcp0.sub(pk_mcp0).length() + 0.009 * h_scale
+                let palm_w1 = ix_mcp1.sub(pk_mcp1).length() + 0.009 * h_scale
+                emit_obj(mut stage.scene3d, r.aov_mode, r.m_palm_box,
+                    basis_y_scaled(palm_c0, pn0, ix_mcp0.sub(pk_mcp0), palm_w0, 0.018 * h_scale, palm_len0 * 0.86),
+                    basis_y_scaled(palm_c1, pn1, ix_mcp1.sub(pk_mcp1), palm_w1, 0.018 * h_scale, palm_len1 * 0.86),
+                    mat_skin.clone())
 
-                let b0 = sample_lm(r.frame_data, r.num_frames, f_close, i0)
-                let b1 = sample_lm(r.frame_data, r.num_frames, f_close, i0 + 1u64)
-                let b2 = sample_lm(r.frame_data, r.num_frames, f_close, i0 + 2u64)
-                let b3 = sample_lm(r.frame_data, r.num_frames, f_close, i0 + 3u64)
-
-                let rb = r_base[d] * h_scale
-                let r1 = rb * 0.90
-                let r2 = rb * 0.78
-                let rt = rb * 0.68
-
-                // 3 phalanges
                 emit_obj(mut stage.scene3d, r.aov_mode, r.m_phalanx,
-                    segment_xf(a0, a1, pn0, rb, rb * 0.94), segment_xf(b0, b1, pn1, rb, rb * 0.94), mat_skin.clone())
-                emit_obj(mut stage.scene3d, r.aov_mode, r.m_phalanx,
-                    segment_xf(a1, a2, pn0, r1, r1 * 0.94), segment_xf(b1, b2, pn1, r1, r1 * 0.94), mat_skin.clone())
-                emit_obj(mut stage.scene3d, r.aov_mode, r.m_phalanx,
-                    segment_xf(a2, a3, pn0, r2, r2 * 0.92), segment_xf(b2, b3, pn1, r2, r2 * 0.92), mat_skin.clone())
+                    segment_xf(ix_mcp0, pk_mcp0, pn0, 0.0095 * h_scale, 0.0095 * h_scale),
+                    segment_xf(ix_mcp1, pk_mcp1, pn1, 0.0095 * h_scale, 0.0095 * h_scale),
+                    mat_skin.clone())
 
-                // 3 knuckle spheres
+                let thenar0 = wr0.lerp(th_mcp0, 0.48).sub(pn0.mul(0.009 * h_scale))
+                let thenar1 = wr1.lerp(th_mcp1, 0.48).sub(pn1.mul(0.009 * h_scale))
                 emit_obj(mut stage.scene3d, r.aov_mode, r.m_sphere,
-                    ellipsoid_xf(a0, pn0, pr0, rb * 1.02, rb * 1.02, rb * 1.02),
-                    ellipsoid_xf(b0, pn1, pr1, rb * 1.02, rb * 1.02, rb * 1.02), mat_skin.clone())
-                emit_obj(mut stage.scene3d, r.aov_mode, r.m_sphere,
-                    ellipsoid_xf(a1, pn0, pr0, r1 * 0.98, r1 * 0.98, r1 * 0.98),
-                    ellipsoid_xf(b1, pn1, pr1, r1 * 0.98, r1 * 0.98, r1 * 0.98), mat_skin.clone())
-                emit_obj(mut stage.scene3d, r.aov_mode, r.m_sphere,
-                    ellipsoid_xf(a2, pn0, pr0, r2 * 0.96, r2 * 0.96, r2 * 0.96),
-                    ellipsoid_xf(b2, pn1, pr1, r2 * 0.96, r2 * 0.96, r2 * 0.96), mat_skin.clone())
+                    ellipsoid_xf(thenar0, th_mcp0.sub(th_cmc0), pn0, 0.013 * h_scale, 0.021 * h_scale, 0.012 * h_scale),
+                    ellipsoid_xf(thenar1, th_mcp1.sub(th_cmc1), pn1, 0.013 * h_scale, 0.021 * h_scale, 0.012 * h_scale),
+                    mat_skin.clone())
 
-                // Fingertip dome
+                let hypo0 = wr0.lerp(pk_mcp0, 0.45).sub(pn0.mul(0.005 * h_scale))
+                let hypo1 = wr1.lerp(pk_mcp1, 0.45).sub(pn1.mul(0.005 * h_scale))
                 emit_obj(mut stage.scene3d, r.aov_mode, r.m_sphere,
-                    ellipsoid_xf(a3, a3.sub(a2), pn0, rt, rt * 1.12, rt * 0.92),
-                    ellipsoid_xf(b3, b3.sub(b2), pn1, rt, rt * 1.12, rt * 0.92), mat_skin.clone())
+                    ellipsoid_xf(hypo0, dist0, pn0, 0.012 * h_scale, 0.024 * h_scale, 0.013 * h_scale),
+                    ellipsoid_xf(hypo1, dist1, pn1, 0.012 * h_scale, 0.024 * h_scale, 0.013 * h_scale),
+                    mat_skin.clone())
 
-                // Dorsal fingernail plate flush on the true outer convex surface of the distal phalanx
-                let dp_dir0 = a3.sub(a2).unit()
-                let dp_dir1 = b3.sub(b2).unit()
-                let mp_dir0 = a2.sub(a1).unit()
-                let mp_dir1 = b2.sub(b1).unit()
-                let bend0 = mp_dir0.sub(dp_dir0.mul(mp_dir0.dot(dp_dir0)))
-                let bend1 = mp_dir1.sub(dp_dir1.mul(mp_dir1.dot(dp_dir1)))
-                let nail_up0 = if bend0.dot(bend0) > 1.0e-5 { bend0.unit() } else { pn0.sub(dp_dir0.mul(pn0.dot(dp_dir0))).unit() }
-                let nail_up1 = if bend1.dot(bend1) > 1.0e-5 { bend1.unit() } else { pn1.sub(dp_dir1.mul(pn1.dot(dp_dir1))).unit() }
-                let nail_c0 = a2.lerp(a3, 0.68).add(nail_up0.mul(rt * 0.78))
-                let nail_c1 = b2.lerp(b3, 0.68).add(nail_up1.mul(rt * 0.78))
-                emit_obj(mut stage.scene3d, r.aov_mode, r.m_nail,
-                    basis_y_scaled(nail_c0, nail_up0, dp_dir0, rt * 1.15, rt * 0.14, rt * 1.10),
-                    basis_y_scaled(nail_c1, nail_up1, dp_dir1, rt * 1.15, rt * 0.14, rt * 1.10), mat_nail.clone())
+                let r_base = [0.0108f32, 0.0086f32, 0.0089f32, 0.0082f32, 0.0072f32]
+                for d in 0..5u64 {
+                    let i0 = 1u64 + d * 4u64
+                    let a0 = sample_lm(r.frame_data, r.num_frames, f_open, i0)
+                    let a1 = sample_lm(r.frame_data, r.num_frames, f_open, i0 + 1u64)
+                    let a2 = sample_lm(r.frame_data, r.num_frames, f_open, i0 + 2u64)
+                    let a3 = sample_lm(r.frame_data, r.num_frames, f_open, i0 + 3u64)
+
+                    let b0 = sample_lm(r.frame_data, r.num_frames, f_close, i0)
+                    let b1 = sample_lm(r.frame_data, r.num_frames, f_close, i0 + 1u64)
+                    let b2 = sample_lm(r.frame_data, r.num_frames, f_close, i0 + 2u64)
+                    let b3 = sample_lm(r.frame_data, r.num_frames, f_close, i0 + 3u64)
+
+                    let rb = r_base[d] * h_scale
+                    let r1 = rb * 0.90
+                    let r2 = rb * 0.78
+                    let rt = rb * 0.68
+
+                    emit_obj(mut stage.scene3d, r.aov_mode, r.m_phalanx,
+                        segment_xf(a0, a1, pn0, rb, rb * 0.94), segment_xf(b0, b1, pn1, rb, rb * 0.94), mat_skin.clone())
+                    emit_obj(mut stage.scene3d, r.aov_mode, r.m_phalanx,
+                        segment_xf(a1, a2, pn0, r1, r1 * 0.94), segment_xf(b1, b2, pn1, r1, r1 * 0.94), mat_skin.clone())
+                    emit_obj(mut stage.scene3d, r.aov_mode, r.m_phalanx,
+                        segment_xf(a2, a3, pn0, r2, r2 * 0.92), segment_xf(b2, b3, pn1, r2, r2 * 0.92), mat_skin.clone())
+
+                    emit_obj(mut stage.scene3d, r.aov_mode, r.m_sphere,
+                        ellipsoid_xf(a0, pn0, pr0, rb * 1.02, rb * 1.02, rb * 1.02),
+                        ellipsoid_xf(b0, pn1, pr1, rb * 1.02, rb * 1.02, rb * 1.02), mat_skin.clone())
+                    emit_obj(mut stage.scene3d, r.aov_mode, r.m_sphere,
+                        ellipsoid_xf(a1, pn0, pr0, r1 * 0.98, r1 * 0.98, r1 * 0.98),
+                        ellipsoid_xf(b1, pn1, pr1, r1 * 0.98, r1 * 0.98, r1 * 0.98), mat_skin.clone())
+                    emit_obj(mut stage.scene3d, r.aov_mode, r.m_sphere,
+                        ellipsoid_xf(a2, pn0, pr0, r2 * 0.96, r2 * 0.96, r2 * 0.96),
+                        ellipsoid_xf(b2, pn1, pr1, r2 * 0.96, r2 * 0.96, r2 * 0.96), mat_skin.clone())
+
+                    emit_obj(mut stage.scene3d, r.aov_mode, r.m_sphere,
+                        ellipsoid_xf(a3, a3.sub(a2), pn0, rt, rt * 1.12, rt * 0.92),
+                        ellipsoid_xf(b3, b3.sub(b2), pn1, rt, rt * 1.12, rt * 0.92), mat_skin.clone())
+
+                    let dp_dir0 = a3.sub(a2).unit()
+                    let dp_dir1 = b3.sub(b2).unit()
+                    let mp_dir0 = a2.sub(a1).unit()
+                    let mp_dir1 = b2.sub(b1).unit()
+                    let bend0 = mp_dir0.sub(dp_dir0.mul(mp_dir0.dot(dp_dir0)))
+                    let bend1 = mp_dir1.sub(dp_dir1.mul(mp_dir1.dot(dp_dir1)))
+                    let nail_up0 = if bend0.dot(bend0) > 1.0e-5 { bend0.unit() } else { pn0.sub(dp_dir0.mul(pn0.dot(dp_dir0))).unit() }
+                    let nail_up1 = if bend1.dot(bend1) > 1.0e-5 { bend1.unit() } else { pn1.sub(dp_dir1.mul(pn1.dot(dp_dir1))).unit() }
+                    let nail_c0 = a2.lerp(a3, 0.68).add(nail_up0.mul(rt * 0.78))
+                    let nail_c1 = b2.lerp(b3, 0.68).add(nail_up1.mul(rt * 0.78))
+                    emit_obj(mut stage.scene3d, r.aov_mode, r.m_nail,
+                        basis_y_scaled(nail_c0, nail_up0, dp_dir0, rt * 1.15, rt * 0.14, rt * 1.10),
+                        basis_y_scaled(nail_c1, nail_up1, dp_dir1, rt * 1.15, rt * 0.14, rt * 1.10), mat_nail.clone())
+                }
             }
 
-            // ── Draws 54 .. 54+N_o-1: Static Occluders ──────────────────────
+            // ── Static Occluders ────────────────────────────────────────────
             for oi in 0..r.num_occluders {
                 let ob = oi * 16u64
                 let kind = r.occ_data[ob + 0u64]
@@ -687,7 +1253,7 @@ impl bloodshot.Painter for StudioRig {
                 }
             }
 
-            // ── Draws 54+N_o .. : Progressive Ink Micro-Segments ────────────
+            // ── Progressive Ink Micro-Segments ──────────────────────────────
             if r.ink_visible {
                 for si in 0..r.num_ink {
                     let ib = si * 8u64
@@ -715,7 +1281,6 @@ impl bloodshot.Painter for StudioRig {
                     let uz = dz / seg_len
                     let mid_x = 0.5 * (x0 + x1)
                     let mid_z = 0.5 * (z0 + z1)
-                    // Extend slightly by 0.45 * width at ends so consecutive micro-segments form a seamless ribbon
                     let total_len = seg_len + w_m * 0.85
 
                     let age = if t_now > t_e { t_now - t_e } else { 0.0f32 }
@@ -741,12 +1306,16 @@ impl bloodshot.Painter for StudioRig {
             // ── Studio Area Lighting (emitted AFTER geometry so draw indices stay fixed) ─
             let up = v(0.0, 1.0, 0.0)
             let aim = v(0.0, 0.0, 0.0)
-            // Warm directional key softbox (upper-front-left, casts crisp readable hand/pen shadows)
-            stage.scene3d.area_light(r.m_card, v(-0.34, 0.66, -0.26), aim, up, 0.34, 0.34, v(14.5, 13.6, 11.8))
-            // Cool sky fill softbox (upper-right)
-            stage.scene3d.area_light(r.m_card, v(0.54, 0.56, 0.30), aim, up, 0.52, 0.44, v(4.2, 4.9, 5.8))
-            // Soft overhead bounce card
-            stage.scene3d.area_light(r.m_card, v(0.0, 0.92, 0.12), aim, up, 0.60, 0.45, v(2.4, 2.4, 2.5))
+            if r.use_hdri {
+                // Balanced studio softboxes paired with CC0 HDRI dome (matched luminance & crisp readable shadows!)
+                stage.scene3d.area_light(r.m_card, v(-0.34, 0.64, -0.26), aim, up, 0.32, 0.32, v(12.8, 11.9, 10.3))
+                stage.scene3d.area_light(r.m_card, v(0.54, 0.56, 0.30), aim, up, 0.52, 0.44, v(3.0, 3.6, 4.3))
+                stage.scene3d.area_light(r.m_card, v(0.0, 0.92, 0.12), aim, up, 0.60, 0.45, v(1.5, 1.5, 1.6))
+            } else {
+                stage.scene3d.area_light(r.m_card, v(-0.34, 0.66, -0.26), aim, up, 0.34, 0.34, v(14.5, 13.6, 11.8))
+                stage.scene3d.area_light(r.m_card, v(0.54, 0.56, 0.30), aim, up, 0.52, 0.44, v(4.2, 4.9, 5.8))
+                stage.scene3d.area_light(r.m_card, v(0.0, 0.92, 0.12), aim, up, 0.60, 0.45, v(2.4, 2.4, 2.5))
+            }
 
             if !r.aov_mode {
                 stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
@@ -763,13 +1332,16 @@ impl bloodshot.Painter for StudioRig {
 
 priv fn load_scene_from_timeline(
     timeline_path: str,
+    assets_dir: str,
     cam_idx_in: u64,
     aov_mode: bool,
     spp: u32,
     bounces: u32,
     denoise_passes: u32,
-    sample_seed: u64
-) -> bloodshot.Scene<StudioRig> needs { std.sys.Fs } fails { bloodshot.Error } {
+    sample_seed: u64,
+    req_f_start: Option<u64>,
+    req_f_end: Option<u64>
+) -> bloodshot.Scene<StudioRig> needs { std.sys.Fs, bloodshot.Host } fails { bloodshot.Error } {
     let raw = std.sys.Fs.read(timeline_path) catch {
         e => fail bloodshot.Error { kind: .Io, detail: "failed to read timeline '${timeline_path}': ${e}" }
     }
@@ -791,6 +1363,8 @@ priv fn load_scene_from_timeline(
     let left_handed = (flags & 2u32) != 0u32
     let pen_type = (flags >> 2u32) & 3u32
     let paper_style = (flags >> 4u32) & 3u32
+    let hand_v2 = (flags & 64u32) != 0u32
+    let use_hdri = (flags & 128u32) != 0u32
 
     let paper_w = load_f32(raw, 32u64)
     let paper_d = load_f32(raw, 36u64)
@@ -809,30 +1383,25 @@ priv fn load_scene_from_timeline(
     let off = 128u64
     let cam_words = num_cameras * 16u64
     let cam_data = Vec.with_capacity<f32>(cam_words)
-    for i in 0..cam_words {
-        cam_data.push(load_f32(raw, off + i * 4u64))
-    }
+    for i in 0..cam_words { cam_data.push(load_f32(raw, off + i * 4u64)) }
     off += cam_words * 4u64
 
     let occ_words = num_occluders * 16u64
     let occ_data = Vec.with_capacity<f32>(occ_words)
-    for i in 0..occ_words {
-        occ_data.push(load_f32(raw, off + i * 4u64))
-    }
+    for i in 0..occ_words { occ_data.push(load_f32(raw, off + i * 4u64)) }
     off += occ_words * 4u64
 
     let frame_words = num_frames * FRAME_STRIDE
     let frame_data = Vec.with_capacity<f32>(frame_words)
-    for i in 0..frame_words {
-        frame_data.push(load_f32(raw, off + i * 4u64))
-    }
+    for i in 0..frame_words { frame_data.push(load_f32(raw, off + i * 4u64)) }
     off += frame_words * 4u64
 
     let ink_words = num_ink * 8u64
     let ink_data = Vec.with_capacity<f32>(ink_words)
-    for i in 0..ink_words {
-        ink_data.push(load_f32(raw, off + i * 4u64))
-    }
+    for i in 0..ink_words { ink_data.push(load_f32(raw, off + i * 4u64)) }
+
+    let hb_word = if num_frames > 0u64 { frame_data[13u64] } else { 0.0f32 }
+    let hand_breadth = if hb_word > 0.03 { hb_word } else { 0.083 * (hand_length / 0.186) }
 
     let cam_idx = if cam_idx_in < num_cameras { cam_idx_in } else { 0u64 }
     let w_px = cam_data[cam_idx * 16u64 + 12u64].to_u32()
@@ -844,6 +1413,94 @@ priv fn load_scene_from_timeline(
     let g = bloodshot.Geometry3D {}
     let paper_map = build_paper_map(mut g, paper_style, paper_w, paper_d, line_spacing_m, paper_srgb)?
 
+    let skin_alb_map = bloodshot.Map3D {}
+    let skin_rgh_map = bloodshot.Map3D {}
+    let skin_nrm_map = bloodshot.Map3D {}
+    let skin_ao_map = bloodshot.Map3D {}
+    let nail_alb_map = bloodshot.Map3D {}
+    let hdri_map = bloodshot.Map3D {}
+
+    let v2_f_start = match req_f_start {
+        .Some(fs) => if fs < num_frames { fs } else { num_frames - 1u64 }
+        .None => 0u64
+    }
+    let v2_f_end = match req_f_end {
+        .Some(fe) => if fe < num_frames { fe } else { num_frames - 1u64 }
+        .None => if num_frames > 0u64 { num_frames - 1u64 } else { 0u64 }
+    }
+    if v2_f_end < v2_f_start { v2_f_end = v2_f_start }
+
+    let v2_forearm: Vec<bloodshot.MeshId> = []
+    let v2_hand: Vec<bloodshot.MeshId> = []
+    let v2_nails: Vec<bloodshot.MeshId> = []
+
+    if use_hdri && !aov_mode {
+        let hdr_path = "${assets_dir}/env/studio_small_09_1k.hdr"
+        let hdr_raw = std.sys.Fs.read(hdr_path) catch {
+            e => fail bloodshot.Error { kind: .Io, detail: "failed to read HDRI '${hdr_path}': ${e}" }
+        }
+        hdri_map = g.hdr(hdr_raw.view_of())?
+    }
+
+    if hand_v2 {
+        let hand_dir = "${assets_dir}/hand"
+        let asset = load_hand_asset_v2("${hand_dir}/mh_hand_v2.bin")?
+        if !aov_mode {
+            skin_alb_map = load_png_map(mut g, "${hand_dir}/skin_albedo.png")?
+            skin_rgh_map = load_png_map(mut g, "${hand_dir}/skin_rough_sss.png")?
+            skin_nrm_map = load_png_map(mut g, "${hand_dir}/skin_normal.png")?
+            skin_ao_map = load_png_map(mut g, "${hand_dir}/skin_ao.png")?
+            nail_alb_map = load_png_map(mut g, "${hand_dir}/nail_albedo.png")?
+        }
+
+        let shutter_frac = 120.0f32 / 360.0f32
+        let count_f = v2_f_end - v2_f_start + 1u64
+        v2_forearm.reserve(count_f)
+        v2_hand.reserve(count_f)
+        v2_nails.reserve(count_f)
+
+        let empty_v3: Vec<bloodshot.V3> = []
+        for k in v2_f_start..(v2_f_end + 1u64) {
+            let f0 = k.to_f32()
+            let (p0, n0) = deform_hand_pose_v2(
+                asset, frame_data.view_of(), num_frames, f0,
+                pen_radius, pen_length, hand_length, hand_breadth, left_handed
+            )
+            if aov_mode {
+                v2_forearm.push(build_submesh_v2(
+                    asset, asset.tris_fa.view_of(), p0.view_of(), n0.view_of(),
+                    empty_v3.view_of(), empty_v3.view_of(), false, left_handed, mut g
+                )?)
+                v2_hand.push(build_submesh_v2(
+                    asset, asset.tris_hd.view_of(), p0.view_of(), n0.view_of(),
+                    empty_v3.view_of(), empty_v3.view_of(), false, left_handed, mut g
+                )?)
+                v2_nails.push(build_submesh_v2(
+                    asset, asset.tris_nl.view_of(), p0.view_of(), n0.view_of(),
+                    empty_v3.view_of(), empty_v3.view_of(), false, left_handed, mut g
+                )?)
+            } else {
+                let f1 = f0 + shutter_frac
+                let (p1, n1) = deform_hand_pose_v2(
+                    asset, frame_data.view_of(), num_frames, f1,
+                    pen_radius, pen_length, hand_length, hand_breadth, left_handed
+                )
+                v2_forearm.push(build_submesh_v2(
+                    asset, asset.tris_fa.view_of(), p0.view_of(), n0.view_of(),
+                    p1.view_of(), n1.view_of(), true, left_handed, mut g
+                )?)
+                v2_hand.push(build_submesh_v2(
+                    asset, asset.tris_hd.view_of(), p0.view_of(), n0.view_of(),
+                    p1.view_of(), n1.view_of(), true, left_handed, mut g
+                )?)
+                v2_nails.push(build_submesh_v2(
+                    asset, asset.tris_nl.view_of(), p0.view_of(), n0.view_of(),
+                    p1.view_of(), n1.view_of(), true, left_handed, mut g
+                )?)
+            }
+        }
+    }
+
     let rig = StudioRig {
         num_frames,
         fps: safe_fps,
@@ -854,6 +1511,8 @@ priv fn load_scene_from_timeline(
         aov_mode,
         ink_visible,
         left_handed,
+        hand_v2,
+        use_hdri,
         pen_type,
         paper_style,
         spp,
@@ -865,6 +1524,7 @@ priv fn load_scene_from_timeline(
         pen_length,
         pen_radius,
         hand_length,
+        hand_breadth,
         skin_lin: srgb_v3(skin_srgb.x, skin_srgb.y, skin_srgb.z),
         ink_lin: srgb_v3(ink_srgb.x, ink_srgb.y, ink_srgb.z),
         barrel_lin: srgb_v3(barrel_srgb.x, barrel_srgb.y, barrel_srgb.z),
@@ -885,6 +1545,7 @@ priv fn load_scene_from_timeline(
         m_phalanx: g.add(mesh_phalanx()),
         m_sphere: g.add(bloodshot.Mesh3D.icosphere(1.0, 2u32)),
         m_forearm: g.add(mesh_forearm()),
+        m_sleeve_v2: g.add(mesh_sleeve_cuff()),
         m_palm_box: g.add(bloodshot.Mesh3D.slab_segs(v(1.0, 1.0, 1.0), 0.38, 3u64)),
         m_nail: g.add(bloodshot.Mesh3D.slab_segs(v(1.0, 1.0, 1.0), 0.30, 2u64)),
         m_ink_seg: g.add(bloodshot.Mesh3D.slab_segs(v(1.0, 1.0, 1.0), 0.25, 1u64)),
@@ -892,6 +1553,17 @@ priv fn load_scene_from_timeline(
         m_occ_cyl: g.add(bloodshot.Mesh3D.cylinder(0.5, 1.0, 32u64, true)),
         m_card: g.add(bloodshot.Mesh3D.panel()),
         paper_map,
+        v2_f_start,
+        v2_f_end,
+        v2_forearm,
+        v2_hand,
+        v2_nails,
+        skin_alb_map,
+        skin_rgh_map,
+        skin_nrm_map,
+        skin_ao_map,
+        nail_alb_map,
+        hdri_map,
     }
 
     let dur_ns = (num_frames * 1_000_000_000u64) / safe_fps.to_u64()
@@ -922,6 +1594,24 @@ priv fn load_scene_from_timeline(
     }
 }
 
+priv fn parse_u64_opt(opt: Option<str>) -> Option<u64> {
+    match opt {
+        .None => .None
+        .Some(s) => {
+            let acc = 0u64
+            let any = false
+            for i in 0..s.len() {
+                let ch = s.byte(i)
+                if ch >= 48u8 && ch <= 57u8 {
+                    acc = acc * 10u64 + (ch - 48u8).to_u64()
+                    any = true
+                }
+            }
+            if any { .Some(acc) } else { .None }
+        }
+    }
+}
+
 pub fn run() -> u8 needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
     ui.WindowHost, bloodshot.Host, bloodshot.TextHost
@@ -933,15 +1623,21 @@ pub fn run() -> u8 needs {
             return 1u8
         }
     }
+    let assets_dir = match env_str("HW_ASSETS_DIR") {
+        .Some(a) => a
+        .None => "../../assets"
+    }
     let cam_idx = parse_u64_default(env_str("HW_CAM"), 0u64)
     let aov_mode = parse_u64_default(env_str("HW_AOV"), 0u64) != 0u64
     let spp = parse_u64_default(env_str("HW_SPP"), 24u64).to_u32()
     let bounces = parse_u64_default(env_str("HW_BOUNCES"), 4u64).to_u32()
     let denoise = parse_u64_default(env_str("HW_DENOISE"), 3u64).to_u32()
     let seed = parse_u64_default(env_str("HW_SEED"), 42u64)
+    let f_start = parse_u64_opt(env_str("HW_FRAME_START"))
+    let f_end = parse_u64_opt(env_str("HW_FRAME_END"))
 
     let scene = try {
-        load_scene_from_timeline(timeline_path, cam_idx, aov_mode, spp, bounces, denoise, seed)?
+        load_scene_from_timeline(timeline_path, assets_dir, cam_idx, aov_mode, spp, bounces, denoise, seed, f_start, f_end)?
     } catch {
         e => {
             std.sys.Stdio.eprintln("handwriting_studio error [${e.kind}]: ${e.detail}")

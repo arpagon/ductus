@@ -35,6 +35,7 @@ class StyleConfig:
 class WriterConfig:
     handedness: str = "right"  # "right" | "left"
     grip: str = "dynamic_tripod"  # "dynamic_tripod" | "lateral_tripod" | "dynamic_quadrupod"
+    hand_mode: str = "articulated_v1"  # "articulated_v1" (legacy) | "skinned_v2" (continuous CC0 DQS)
     hand_length_mm: float = 186.0  # ANSUR II unisex median
     hand_breadth_mm: float = 83.0
     pen_elevation_deg: float = 55.0
@@ -103,6 +104,7 @@ class RenderConfig:
     beauty_trace_backend: str = "wgpu"  # RTX 3090 Vulkan GPU
     shutter_deg: float = 120.0
     aov_stride: int = 1  # 1 = every frame
+    use_hdri: Optional[bool] = None  # None -> True for skinned_v2, False for articulated_v1
 
 
 @dataclass

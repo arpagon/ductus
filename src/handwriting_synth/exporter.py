@@ -68,25 +68,45 @@ SEMANTIC_CLASSES: Dict[int, str] = {
 }
 
 
-def build_draw_order_manifest(num_occluders: int) -> Dict:
+def build_draw_order_manifest(num_occluders: int, hand_mode: str = "articulated_v1") -> Dict:
     """Return exact draw-index -> semantic class mapping matching handwriting_studio.blood.
 
     Draw order emitted in handwriting_studio.blood:
-      0       : desk
-      1       : paper
-      2       : pen_tip
-      3..6    : pen_barrel (nose cone, grip sleeve, main barrel, tail cap/clip)
-      7..8    : forearm (forearm skin, sleeve cuff)
-      9..13   : hand palm (wrist bridge, palm core, metacarpal arch, thenar pad, hypothenar pad)
-      14..53  : 5 digits x 8 parts = 40 instances
-                (per digit: 3 phalanges + 3 knuckle spheres + fingertip dome + fingernail)
-      54 .. 54+N_o-1 : static occluders
-      54+N_o ..      : progressive ink micro-segments
+      Common prefix (0..6):
+        0       : desk
+        1       : paper
+        2       : pen_tip
+        3..6    : pen_barrel (nose cone, grip sleeve, main barrel, tail cap/clip)
+
+      articulated_v1 (legacy):
+        7..8    : forearm (forearm skin, sleeve cuff)
+        9..13   : hand palm (5 articulated primitives)
+        14..53  : 5 digits x 8 parts = 40 instances
+        54 .. 54+N_o-1 : static occluders
+        54+N_o ..      : progressive ink micro-segments
+
+      skinned_v2 (continuous CC0 DQS hand + forearm):
+        7..8    : forearm (continuous forearm_skin, tailored sleeve cuff)
+        9..10   : hand (continuous hand_skin seamlessly welded at wrist, sculpted fingernails)
+        11 .. 11+N_o-1 : static occluders
+        11+N_o ..      : progressive ink micro-segments
     """
-    static_end = 54 + num_occluders
-    return {
-        "semantic_classes": {str(k): v for k, v in SEMANTIC_CLASSES.items()},
-        "ranges": [
+    if hand_mode == "skinned_v2":
+        occ_start = 11
+        static_end = occ_start + num_occluders
+        ranges = [
+            {"start": 0, "end": 0, "class_id": 1, "class_name": "desk"},
+            {"start": 1, "end": 1, "class_id": 2, "class_name": "paper"},
+            {"start": 2, "end": 2, "class_id": 5, "class_name": "pen_tip"},
+            {"start": 3, "end": 6, "class_id": 4, "class_name": "pen_barrel"},
+            {"start": 7, "end": 8, "class_id": 7, "class_name": "forearm"},
+            {"start": 9, "end": 10, "class_id": 6, "class_name": "hand"},
+            {"start": occ_start, "end": occ_start + num_occluders - 1, "class_id": 8, "class_name": "occluder"},
+            {"start": static_end, "end": -1, "class_id": 3, "class_name": "ink"},
+        ]
+    else:
+        static_end = 54 + num_occluders
+        ranges = [
             {"start": 0, "end": 0, "class_id": 1, "class_name": "desk"},
             {"start": 1, "end": 1, "class_id": 2, "class_name": "paper"},
             {"start": 2, "end": 2, "class_id": 5, "class_name": "pen_tip"},
@@ -95,7 +115,11 @@ def build_draw_order_manifest(num_occluders: int) -> Dict:
             {"start": 9, "end": 53, "class_id": 6, "class_name": "hand"},
             {"start": 54, "end": 54 + num_occluders - 1, "class_id": 8, "class_name": "occluder"},
             {"start": static_end, "end": -1, "class_id": 3, "class_name": "ink"},
-        ],
+        ]
+    return {
+        "hand_mode": hand_mode,
+        "semantic_classes": {str(k): v for k, v in SEMANTIC_CLASSES.items()},
+        "ranges": ranges,
         "ink_start_index": static_end,
         "pen_tip_draw_index": 2,
     }
@@ -125,6 +149,9 @@ def write_timeline_bin(
     n_ink = len(ink_segs)
     n_occ = len(cfg.occluders)
 
+    is_v2 = cfg.writer.hand_mode == "skinned_v2"
+    use_hdri = cfg.render.use_hdri if cfg.render.use_hdri is not None else is_v2
+
     flags = 0
     if cfg.pen.ink_visible:
         flags |= 1 << 0
@@ -132,6 +159,10 @@ def write_timeline_bin(
         flags |= 1 << 1
     flags |= (PEN_TYPE_CODE.get(cfg.pen.pen_type, 0) & 0x3) << 2
     flags |= (PAPER_STYLE_CODE.get(cfg.paper.style, 0) & 0x3) << 4
+    if is_v2:
+        flags |= 1 << 6
+    if use_hdri:
+        flags |= 1 << 7
 
     buf = bytearray()
 
@@ -222,6 +253,7 @@ def write_timeline_bin(
         )
 
     # 5. Frame Poses (n_frames * 88 f32)
+    hand_breadth_word = float(cfg.writer.hand_breadth_mm * 1e-3) if is_v2 else 0.0
     for fr in rig.frames:
         vals: List[float] = [
             float(fr.t_sec),
@@ -237,7 +269,7 @@ def write_timeline_bin(
             float(fr.pen_right[0]),
             float(fr.pen_right[1]),
             float(fr.pen_right[2]),
-            0.0,
+            hand_breadth_word,
             0.0,
             0.0,
         ]
@@ -452,11 +484,12 @@ def build_base_annotations(
         "scenario_name": cfg.scenario_name,
         "text": cfg.text,
         "seed": cfg.seed,
+        "hand_mode": cfg.writer.hand_mode,
         "ink_visible": cfg.pen.ink_visible,
         "fps": cfg.render.fps,
         "num_frames": len(rig.frames),
         "total_duration_s": round(traj.total_duration_s, 6),
-        "draw_order_manifest": build_draw_order_manifest(len(cfg.occluders)),
+        "draw_order_manifest": build_draw_order_manifest(len(cfg.occluders), hand_mode=cfg.writer.hand_mode),
         "cameras": [c.to_metadata_dict() for c in cameras],
         "strokes": stroke_list,
         "frames": frames_gt,
