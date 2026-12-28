@@ -468,55 +468,57 @@ def solve_hand_rig(cfg: SceneConfig, traj: HandwritingTrajectory) -> RigTimeline
         # Continuous skinned_v2 anatomical open-web grasp:
         # - Pen shaft rests ON the radial first web-space saddle (purlicue, outside the
         #   2nd metacarpal) rather than passing through the solid palm body.
-        # - Contact targets use true hm08 pad thickness + actual rendered grip sleeve
-        #   outer radius (1.092 * r_pen) with explicit 3-point / 4-point equilibrium angles.
-        # - Whole hand tracks pen-up vertical lifts smoothly (0.92 * tip_y), while ulnar
-        #   pinky rests near the paper on pen-down strokes without penetrating y = 0.
+        # - Contact targets use rounded hm08 palmar pad thickness + actual rendered grip
+        #   sleeve outer radius (1.092 * r_pen) with palmar-pad contact (`c_frac` 0.88-0.96),
+        #   realistic dorsal nail clearance (zero nail-grasp), and zero tripod digit clashes.
+        # - Supporting ring/pinky curl smoothly inward into the palm so the rounded ulnar
+        #   side of the 5th digit rests gently on the paper during pen-down and lifts cleanly
+        #   on pen-up travel frames without penetrating y = 0.
         B = anth.hand_breadth_m
         palm_len = 0.515 * anth.hand_length_m
         r_barrel_target = r_pen * 1.092
         pad_radii_eff = {
-            "thumb": 0.0064 * scale,
-            "index": 0.0046 * scale,
-            "middle": (0.0048 if grip == "dynamic_quadrupod" else 0.0064) * scale,
-            "ring": 0.0064 * scale,
-            "pinky": 0.0052 * scale,
+            "thumb": 0.0053 * scale,
+            "index": 0.0045 * scale,
+            "middle": (0.0047 if grip == "dynamic_quadrupod" else 0.0048) * scale,
+            "ring": 0.0048 * scale,
+            "pinky": 0.0050 * scale,
         }
         if grip == "dynamic_quadrupod":
             q_rest_map = {
                 "thumb": np.deg2rad([28.0, 6.0, 18.0, 18.0]),
-                "index": np.deg2rad([0.0, 44.0, 50.0, 26.0]),
-                "middle": np.deg2rad([6.0, 46.0, 52.0, 26.0]),
+                "index": np.deg2rad([0.0, 44.0, 48.0, 22.0]),
+                "middle": np.deg2rad([6.0, 46.0, 50.0, 24.0]),
                 "ring": np.deg2rad([10.0, 50.0, 56.0, 28.0]),
-                "pinky": np.deg2rad([-6.0, 60.0, 66.0, 38.0]),
+                "pinky": np.deg2rad([-2.0, 44.0, 72.0, 46.0]),
             }
         elif grip == "lateral_tripod":
             q_rest_map = {
                 "thumb": np.deg2rad([26.0, 8.0, 20.0, 20.0]),
-                "index": np.deg2rad([2.0, 44.0, 50.0, 26.0]),
+                "index": np.deg2rad([2.0, 44.0, 48.0, 22.0]),
                 "middle": np.deg2rad([6.0, 48.0, 54.0, 26.0]),
-                "ring": np.deg2rad([-2.0, 58.0, 64.0, 36.0]),
-                "pinky": np.deg2rad([-6.0, 62.0, 68.0, 40.0]),
+                "ring": np.deg2rad([0.0, 48.0, 68.0, 44.0]),
+                "pinky": np.deg2rad([-2.0, 44.0, 72.0, 46.0]),
             }
         else:
             q_rest_map = {
                 "thumb": np.deg2rad([28.0, 6.0, 18.0, 18.0]),
-                "index": np.deg2rad([2.0, 44.0, 50.0, 26.0]),
+                "index": np.deg2rad([2.0, 44.0, 48.0, 22.0]),
                 "middle": np.deg2rad([6.0, 48.0, 54.0, 26.0]),
-                "ring": np.deg2rad([-2.0, 58.0, 64.0, 36.0]),
-                "pinky": np.deg2rad([-6.0, 62.0, 68.0, 40.0]),
+                "ring": np.deg2rad([0.0, 48.0, 68.0, 44.0]),
+                "pinky": np.deg2rad([-2.0, 44.0, 72.0, 46.0]),
             }
         splay_map = {
             "index": np.deg2rad(0.0),
             "middle": np.deg2rad(0.0),
-            "ring": np.deg2rad(2.0 if grip == "dynamic_quadrupod" else -5.0),
-            "pinky": np.deg2rad(-10.0),
+            "ring": np.deg2rad(2.0 if grip == "dynamic_quadrupod" else -2.0),
+            "pinky": np.deg2rad(-3.8),
         }
         conv_map = {
             "index": -0.08,
             "middle": 0.0,
-            "ring": 0.22 if grip == "dynamic_quadrupod" else 0.16,
-            "pinky": 0.24,
+            "ring": 0.22,
+            "pinky": 0.26,
         }
 
         _, _, _, th_ergo = _fk_thumb_local_v2(
@@ -540,10 +542,10 @@ def solve_hand_rig(cfg: SceneConfig, traj: HandwritingTrajectory) -> RigTimeline
             d_grasp_along = 0.030 * scale
             web_local = np.array([0.54 * B, 0.01 * B, 0.82 * palm_len], dtype=np.float64)
             contact_spec: Dict[str, Tuple[float, float, float, float]] = {
-                "thumb": (0.031 * scale, 0.10, 0.995, 1.0),
-                "index": (0.032 * scale, 0.86, -0.510, 1.0),
-                "middle": (0.026 * scale, 0.10, -0.995, 0.84),
-                "ring": (0.025 * scale, -0.88, -0.475, 0.80),
+                "thumb": (0.031 * scale, 0.10, 0.995, 0.96),
+                "index": (0.035 * scale, 0.90, -0.436, 0.90),
+                "middle": (0.026 * scale, 0.10, -0.995, 0.88),
+                "ring": (0.022 * scale, -0.78, -0.626, 0.92),
             }
         elif grip == "lateral_tripod":
             active_digits = ("thumb", "index", "middle")
@@ -551,9 +553,9 @@ def solve_hand_rig(cfg: SceneConfig, traj: HandwritingTrajectory) -> RigTimeline
             d_grasp_along = 0.029 * scale
             web_local = np.array([0.525 * B, 0.01 * B, 0.82 * palm_len], dtype=np.float64)
             contact_spec = {
-                "thumb": (0.032 * scale, 0.34, 0.940, 1.0),
-                "index": (0.029 * scale, 0.76, -0.650, 1.0),
-                "middle": (0.025 * scale, -0.86, -0.510, 0.80),
+                "thumb": (0.032 * scale, 0.34, 0.940, 0.96),
+                "index": (0.032 * scale, 0.80, -0.600, 0.90),
+                "middle": (0.024 * scale, -0.70, -0.714, 0.92),
             }
         else:  # dynamic_tripod
             active_digits = ("thumb", "index", "middle")
@@ -561,9 +563,9 @@ def solve_hand_rig(cfg: SceneConfig, traj: HandwritingTrajectory) -> RigTimeline
             d_grasp_along = 0.029 * scale
             web_local = np.array([0.525 * B, 0.01 * B, 0.82 * palm_len], dtype=np.float64)
             contact_spec = {
-                "thumb": (0.030 * scale, 0.08, 0.997, 1.0),
-                "index": (0.029 * scale, 0.78, -0.626, 1.0),
-                "middle": (0.025 * scale, -0.86, -0.510, 0.80),
+                "thumb": (0.030 * scale, 0.08, 0.997, 0.96),
+                "index": (0.032 * scale, 0.80, -0.600, 0.90),
+                "middle": (0.024 * scale, -0.70, -0.714, 0.92),
             }
 
         u_pen_l = _unit(web_local - p_grasp_l)
@@ -573,7 +575,7 @@ def solve_hand_rig(cfg: SceneConfig, traj: HandwritingTrajectory) -> RigTimeline
         B_l = np.column_stack((e1_l, e2_l, e3_l))
 
         e1_w = u_pen_nom
-        up_hint = _unit(np.array([-0.18, 0.96, 0.21], dtype=np.float64))
+        up_hint = _unit(np.array([0.06, 0.99, 0.10], dtype=np.float64))
         e2_w = _unit(up_hint - np.dot(up_hint, e1_w) * e1_w)
         e3_w = _unit(np.cross(e1_w, e2_w))
         B_w = np.column_stack((e1_w, e2_w, e3_w))
@@ -787,7 +789,7 @@ def solve_hand_rig(cfg: SceneConfig, traj: HandwritingTrajectory) -> RigTimeline
                 grasp_errors_mm[digit] = err_mm
             else:
                 q_sol = q_rest_map[digit].copy()
-                ripple_amp = 0.04 if is_v2 else 0.05
+                ripple_amp = 0.03 if is_v2 else 0.05
                 ripple = ripple_amp * np.sin(2.0 * np.pi * 0.45 * t_sec + (0.5 if digit == "pinky" else 0.0))
                 q_sol[1] = float(np.clip(q_sol[1] + ripple, FINGER_ROM_MIN[1], FINGER_ROM_MAX[1]))
                 q_sol[2] = float(np.clip(q_sol[2] + ripple, FINGER_ROM_MIN[2], FINGER_ROM_MAX[2]))
@@ -797,7 +799,7 @@ def solve_hand_rig(cfg: SceneConfig, traj: HandwritingTrajectory) -> RigTimeline
                 pts_w = [p_wrist_c + R_palm @ pt for pt in pts_l]
 
                 # Ensure non-penetration above paper plane
-                min_y_allowed = (0.0062 * scale) if is_v2 else (0.85 * r_pad)
+                min_y_allowed = (0.0052 * scale) if is_v2 else (0.85 * r_pad)
                 step_inc = 0.02 if is_v2 else 0.025
                 max_steps = 35 if is_v2 else 30
                 if min(float(p[1]) for p in pts_w) < min_y_allowed:

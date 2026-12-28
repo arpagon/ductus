@@ -144,6 +144,16 @@ def render_macro_closeups(out_dir: Path) -> None:
             exposure=1.10,
         )
     )
+    cfg.cameras.append(
+        CameraConfig(
+            name="cam_06_closeup_support_fingers",
+            eye=(-0.095, 0.068, 0.125),
+            target=(0.044, 0.017, 0.018),
+            fov_y_deg=28.0,
+            f_stop=11.0,
+            exposure=1.10,
+        )
+    )
     traj = generate_trajectory(cfg, EXP_ROOT / "assets")
     rig = solve_hand_rig(cfg, traj)
     cams = build_camera_rig(cfg)
@@ -168,6 +178,7 @@ def render_macro_closeups(out_dir: Path) -> None:
         (3, "closeup_grip_nails_f0120.png"),
         (4, "closeup_dorsal_knuckles_f0120.png"),
         (5, "_tmp_web_right_f0120.png"),
+        (6, "closeup_support_fingers_f0120.png"),
     ):
         out_p = out_dir / fname
         proc = subprocess.run(

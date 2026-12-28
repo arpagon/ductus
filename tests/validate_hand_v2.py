@@ -8,10 +8,13 @@ verification, and exact pixel-center M5 ray-cast parity — without lowering any
 
   M1:  Actually measured posed wrist-seam, UV-seam, and nail-boundary continuity
   M2:  Rendered surface paper non-penetration across all frames of 6 combos + 3 benchmarks
+  M2b: Ulnar support grounding on pen-down vs clean vertical lift on pen-up across all 9 cases
   M3n: Negative control — synthetic triangle crossing pen with all 3 vertices outside
   M3a: Independent triangle-level + pen-axis + exact tri-tri non-interpenetration against
        exact rendered pen profile (tip, cone, grip bulge, barrel, cap) across all frames
-  M3b: Active digit non-floating contact against exact rendered pen profile
+  M3b: Active digit non-floating contact against exact rendered pen profile (legacy M3b)
+  M3c: Active digit actual triangle-surface & exact 3D pen-mesh contact (~0.1-0.2 mm) + nail clearance
+  M3d: Negative control — naive blanket r_clear reduction without triangle-chord safety causes crossings
   M4a: 21-landmark-to-surface anatomical consistency
   M4b: Biomechanical rig integrity (0 ROM violations, <0.1% bone drift, smoothness, IK)
   M5:  Beauty + pinhole AOV parity + exact pixel-center Python-vs-Bloodshot ray-cast parity
@@ -215,6 +218,97 @@ def check_m3_negative_control() -> Dict[str, Any]:
     )
 
 
+def check_m3d_blanket_r_clear_negative_control(asset: Any) -> Dict[str, Any]:
+    """Negative control: naive blanket r_clear reduction without triangle-chord safety MUST fail with crossings,
+    while default triangle-chord-safe conformity achieves 0 crossings & ~0.10-0.20 mm actual contact."""
+    cfg = SceneConfig.from_json(EXP_ROOT / "configs" / "occluded_lateral.json")
+    cfg.writer.hand_mode = "skinned_v2"
+    traj = generate_trajectory(cfg, EXP_ROOT / "assets")
+    rig = solve_hand_rig(cfg, traj)
+    fr = rig.frames[154]
+
+    pen_r = cfg.pen.pen_radius_mm * 1e-3
+    pen_l = cfg.pen.pen_length_mm * 1e-3
+    hl = cfg.writer.hand_length_mm * 1e-3
+    hb = cfg.writer.hand_breadth_mm * 1e-3
+
+    # Naive blanket reduction to +0.08 mm WITHOUT Pass 2 triangle-chord safety
+    mesh_naive = deform_hand_mesh(
+        asset=asset,
+        landmarks_22=fr.landmarks,
+        palm_right=fr.palm_right,
+        palm_normal=fr.palm_normal,
+        pen_tip=fr.pen_tip,
+        pen_axis=fr.pen_axis,
+        pen_radius_m=pen_r,
+        pen_length_m=pen_l,
+        hand_length_m=hl,
+        hand_breadth_m=hb,
+        left_handed=True,
+        vertex_clearance_m=0.00008,
+        tri_min_clearance_m=0.0,
+        tri_chord_iters=0,
+    )
+    tris_naive = np.vstack([mesh_naive.tris_forearm, mesh_naive.tris_hand, mesh_naive.tris_nails])
+    res_naive = evaluate_pen_mesh_intersection(
+        positions=mesh_naive.positions,
+        tris=tris_naive,
+        pen_tip=fr.pen_tip,
+        pen_axis=fr.pen_axis,
+        pen_right=fr.pen_right,
+        pen_radius_m=pen_r,
+        pen_length_m=pen_l,
+        pen_type=cfg.pen.pen_type,
+        run_exact_tri_tri=True,
+    )
+
+    # Default triangle-chord-safe conformity
+    mesh_safe = deform_hand_mesh(
+        asset=asset,
+        landmarks_22=fr.landmarks,
+        palm_right=fr.palm_right,
+        palm_normal=fr.palm_normal,
+        pen_tip=fr.pen_tip,
+        pen_axis=fr.pen_axis,
+        pen_radius_m=pen_r,
+        pen_length_m=pen_l,
+        hand_length_m=hl,
+        hand_breadth_m=hb,
+        left_handed=True,
+    )
+    tris_safe = np.vstack([mesh_safe.tris_forearm, mesh_safe.tris_hand, mesh_safe.tris_nails])
+    res_safe = evaluate_pen_mesh_intersection(
+        positions=mesh_safe.positions,
+        tris=tris_safe,
+        pen_tip=fr.pen_tip,
+        pen_axis=fr.pen_axis,
+        pen_right=fr.pen_right,
+        pen_radius_m=pen_r,
+        pen_length_m=pen_l,
+        pen_type=cfg.pen.pen_type,
+        run_exact_tri_tri=True,
+    )
+
+    passed = (
+        res_naive["vertex_penetrating_count"] == 0
+        and res_naive["penetrating_tris"] > 0
+        and res_naive["min_tri_signed_dist_mm"] < 0.0
+        and res_naive["tri_tri_intersecting_pairs"] > 0
+        and res_safe["penetrating_tris"] == 0
+        and res_safe["tri_tri_intersecting_pairs"] == 0
+        and res_safe["min_tri_signed_dist_mm"] >= 0.09
+    )
+    return _check(
+        "M3d_negative_control_blanket_r_clear_reduction_vs_tri_chord_safe",
+        passed,
+        {
+            "naive_blanket_0p08mm_no_chord_pass": res_naive,
+            "default_tri_chord_safe_conformity": res_safe,
+        },
+        "naive blanket r_clear (+0.08mm, no chord pass) fools vertex check (0 pen verts) yet fails tri & tri-tri tests (>0 crossings); default tri-chord-safe pass has 0 crossings & min_tri >= +0.09mm",
+    )
+
+
 def check_m1_to_m4_all_grasps_and_benchmarks(asset_path: Path) -> List[Dict[str, Any]]:
     asset = load_hand_rest_asset(asset_path)
 
@@ -245,8 +339,10 @@ def check_m1_to_m4_all_grasps_and_benchmarks(asset_path: Path) -> List[Dict[str,
 
     all_m1_ok = True
     all_m2_ok = True
+    all_m2b_ok = True
     all_m3_tri_ok = True
     all_m3_contact_ok = True
+    all_m3c_surface_ok = True
     all_m4_ok = True
     all_bio_ok = True
     total_frames_checked = 0
@@ -290,6 +386,19 @@ def check_m1_to_m4_all_grasps_and_benchmarks(asset_path: Path) -> List[Dict[str,
         if m["M2_paper_penetrating_verts"] > 0 or m["M2_min_surface_y_mm"] < 0.0:
             all_m2_ok = False
 
+        down_med = m["M2_down_median_min_y_mm"]
+        up_hi_med = m["M2_up_high_median_min_y_mm"]
+        low_bones = {int(b) for b in m["M2_down_lowest_bones"].keys()}
+        if (
+            down_med is None
+            or up_hi_med is None
+            or down_med > 0.65
+            or up_hi_med < 3.0
+            or (up_hi_med - down_med) < 2.5
+            or not low_bones.issubset({14, 15, 16})
+        ):
+            all_m2b_ok = False
+
         if (
             m["M3_axis_hit_frames"] > 0
             or m["M3_pen_tri_frames"] > 0
@@ -303,6 +412,16 @@ def check_m1_to_m4_all_grasps_and_benchmarks(asset_path: Path) -> List[Dict[str,
         for d, stats in m["M3_active_digit_gap_mm"].items():
             if stats["median"] is None or stats["median"] > 1.2 or stats["max"] > 2.5:
                 all_m3_contact_ok = False
+
+        for d, tstats in m["M3_active_digit_tri_surface_gap_mm"].items():
+            if tstats["median"] is None or tstats["median"] > 0.20 or tstats["p95"] > 0.25 or tstats["max"] > 0.30:
+                all_m3c_surface_ok = False
+        for d, estats in m["M3_active_digit_exact_pen_mesh_gap_mm"].items():
+            if estats["median"] is None or estats["median"] > 0.20 or estats["max"] > 0.30:
+                all_m3c_surface_ok = False
+        for d, ng in m["M3_active_digit_nail_min_gap_mm"].items():
+            if ng is None or ng < 1.5:
+                all_m3c_surface_ok = False
 
         lm = m["M4_landmark_to_surface_mm"]
         if not (0.05 <= lm["min"] and 3.0 <= lm["median"] <= 12.0 and lm["max"] <= 22.0):
@@ -343,6 +462,8 @@ def check_m1_to_m4_all_grasps_and_benchmarks(asset_path: Path) -> List[Dict[str,
                         "down_min_y_mm": v["M2_down_min_y_mm"],
                         "down_med_min_y_mm": v["M2_down_median_min_y_mm"],
                         "up_min_y_mm": v["M2_up_min_y_mm"],
+                        "up_high_med_min_y_mm": v["M2_up_high_median_min_y_mm"],
+                        "down_lowest_bones": v["M2_down_lowest_bones"],
                         "pen_verts": v["M2_paper_penetrating_verts"],
                     }
                     for k, v in reports.items()
@@ -350,7 +471,24 @@ def check_m1_to_m4_all_grasps_and_benchmarks(asset_path: Path) -> List[Dict[str,
             },
             "0 surface vertices below y = 0 across 100% of frames in all 6 combos + 3 benchmarks",
         ),
+        _check(
+            "M2b_ulnar_support_down_vs_lift_all_cases",
+            all_m2b_ok,
+            {
+                k: {
+                    "down_med_min_y_mm": v["M2_down_median_min_y_mm"],
+                    "up_high_med_min_y_mm": v["M2_up_high_median_min_y_mm"],
+                    "lift_delta_mm": round(v["M2_up_high_median_min_y_mm"] - v["M2_down_median_min_y_mm"], 3)
+                    if (v["M2_up_high_median_min_y_mm"] is not None and v["M2_down_median_min_y_mm"] is not None)
+                    else None,
+                    "down_lowest_bones": v["M2_down_lowest_bones"],
+                }
+                for k, v in reports.items()
+            },
+            "pen-down grounded ulnar 5th-digit support (bones 14..16, med <= 0.65 mm), clean peak lift (tip_y>=3mm med >= 3.0 mm, delta >= 2.5 mm)",
+        ),
         check_m3_negative_control(),
+        check_m3d_blanket_r_clear_negative_control(asset),
         _check(
             "M3a_triangle_level_pen_and_web_non_interpenetration_all_frames",
             all_m3_tri_ok,
@@ -380,6 +518,19 @@ def check_m1_to_m4_all_grasps_and_benchmarks(asset_path: Path) -> List[Dict[str,
             all_m3_contact_ok,
             {k: v["M3_active_digit_gap_mm"] for k, v in reports.items()},
             "active grasping digits median gap <= 1.2 mm and max <= 2.5 mm vs exact rendered pen profile across all 9 cases",
+        ),
+        _check(
+            "M3c_active_digit_actual_surface_contact_and_nail_clearance",
+            all_m3c_surface_ok,
+            {
+                k: {
+                    "tri_surface_gap_mm": v["M3_active_digit_tri_surface_gap_mm"],
+                    "exact_pen_mesh_gap_mm": v["M3_active_digit_exact_pen_mesh_gap_mm"],
+                    "nail_min_gap_mm": v["M3_active_digit_nail_min_gap_mm"],
+                }
+                for k, v in reports.items()
+            },
+            "every active digit actual continuous tri-surface & exact 3D pen-mesh contact median <= 0.20 mm (p95 <= 0.25, max <= 0.30 mm) and active nails >= 1.5 mm clear (zero nail-grasp)",
         ),
         _check(
             "M4a_landmark_to_surface_consistency_all_frames",

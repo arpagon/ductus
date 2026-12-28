@@ -417,7 +417,122 @@ priv fn accumulate_welded_normals(
     }
 }
 
-/// Evaluate exact DQS + soft-tissue pen/paper contact conformity + welded normals for one fractional frame `f_pos`.
+priv fn pen_env_radius(s_al: f32, pen_radius: f32, pen_length: f32) -> f32 {
+    if s_al < 0.0080 {
+        pen_radius * 0.46 * ui.clamp01(s_al / 0.0080)
+    } else if s_al < 0.0129 {
+        pen_radius * (0.46 + 0.10 * (s_al - 0.0080) / 0.0049)
+    } else if s_al < 0.01808 {
+        pen_radius * (0.56 + 0.28 * (s_al - 0.0129) / 0.00518)
+    } else if s_al < 0.0215 {
+        pen_radius * (0.84 + 0.16 * (s_al - 0.01808) / 0.00342)
+    } else if s_al < 0.02582 {
+        pen_radius * (1.00 + 0.071 * (s_al - 0.0215) / 0.00432)
+    } else if s_al < 0.0395 {
+        pen_radius * (1.071 + 0.0204 * (s_al - 0.02582) / 0.01368)
+    } else if s_al < 0.05318 {
+        pen_radius * (1.0914 - 0.0306 * (s_al - 0.0395) / 0.01368)
+    } else if s_al < 0.0575 {
+        pen_radius * (1.0608 - 0.0608 * (s_al - 0.05318) / 0.00432)
+    } else if s_al <= pen_length - 0.002 {
+        pen_radius * 1.00
+    } else {
+        0.0f32
+    }
+}
+
+/// Closest point to 2D origin (0, 0) on triangle (ax,ay)-(bx,by)-(cx,cy), returning barycentric weights (w0,w1,w2).
+/// Matches `hand_mesh.py:_closest_pt_on_tri_to_origin_2d` line-for-line!
+priv fn closest_pt_tri_origin_2d(
+    ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32
+) -> (f32, f32, f32) {
+    let abx = bx - ax; let aby = by - ay
+    let bcx = cx - bx; let bcy = cy - by
+    let cax = ax - cx; let cay = ay - cy
+    let c0 = abx * (-ay) - aby * (-ax)
+    let c1 = bcx * (-by) - bcy * (-bx)
+    let c2 = cax * (-cy) - cay * (-cx)
+    let area = abx * (cy - ay) - aby * (cx - ax)
+    let pos_in = c0 >= 0.0 && c1 >= 0.0 && c2 >= 0.0
+    let neg_in = c0 <= 0.0 && c1 <= 0.0 && c2 <= 0.0
+    if (pos_in || neg_in) && std.f32.abs(area) > 1.0e-12 {
+        let inv_a = 1.0 / area
+        return (c1 * inv_a, c2 * inv_a, c0 * inv_a)
+    }
+    let ab2 = abx * abx + aby * aby
+    let t01 = ui.clamp01(-(ax * abx + ay * aby) / std.num.max<f32>(ab2, 1.0e-14))
+    let p01x = ax + t01 * abx; let p01y = ay + t01 * aby
+    let d01 = p01x * p01x + p01y * p01y
+
+    let bc2 = bcx * bcx + bcy * bcy
+    let t12 = ui.clamp01(-(bx * bcx + by * bcy) / std.num.max<f32>(bc2, 1.0e-14))
+    let p12x = bx + t12 * bcx; let p12y = by + t12 * bcy
+    let d12 = p12x * p12x + p12y * p12y
+
+    let ca2 = cax * cax + cay * cay
+    let t20 = ui.clamp01(-(cx * cax + cy * cay) / std.num.max<f32>(ca2, 1.0e-14))
+    let p20x = cx + t20 * cax; let p20y = cy + t20 * cay
+    let d20 = p20x * p20x + p20y * p20y
+
+    if d01 <= d12 && d01 <= d20 {
+        (1.0 - t01, t01, 0.0)
+    } else if d12 <= d20 {
+        (0.0, 1.0 - t12, t12)
+    } else {
+        (t20, 0.0, 1.0 - t20)
+    }
+}
+
+priv fn accumulate_tri_chord_push(
+    tris: [u32],
+    weld_ids: [u32],
+    s_t: [f32],
+    x_t: [f32],
+    y_t: [f32],
+    r_t: [f32],
+    pen_radius: f32,
+    pen_length: f32,
+    c_tri_min: f32,
+    r_broad: f32,
+    mut weld_push: Vec<f32>
+) -> bool {
+    let nt = tris.len() / 3u64
+    let any_bad = false
+    for t in 0..nt {
+        let i0 = tris[t * 3u64].to_u64()
+        let i1 = tris[t * 3u64 + 1u64].to_u64()
+        let i2 = tris[t * 3u64 + 2u64].to_u64()
+        let s0 = s_t[i0]; let s1 = s_t[i1]; let s2 = s_t[i2]
+        let s_lo = std.num.min<f32>(s0, std.num.min<f32>(s1, s2))
+        let s_hi = std.num.max<f32>(s0, std.num.max<f32>(s1, s2))
+        if s_hi < 0.002 || s_lo > pen_length - 0.002 { continue }
+        let r_lo = std.num.min<f32>(r_t[i0], std.num.min<f32>(r_t[i1], r_t[i2]))
+        if r_lo >= r_broad { continue }
+
+        let (w0, w1, w2) = closest_pt_tri_origin_2d(
+            x_t[i0], y_t[i0], x_t[i1], y_t[i1], x_t[i2], y_t[i2]
+        )
+        let p_s = w0 * s0 + w1 * s1 + w2 * s2
+        if p_s < 0.002 || p_s > pen_length - 0.002 { continue }
+        let p_x = w0 * x_t[i0] + w1 * x_t[i1] + w2 * x_t[i2]
+        let p_y = w0 * y_t[i0] + w1 * y_t[i1] + w2 * y_t[i2]
+        let p_r = std.f32.sqrt(p_x * p_x + p_y * p_y)
+        let r_req = pen_env_radius(p_s, pen_radius, pen_length) + c_tri_min
+        if p_r < r_req {
+            any_bad = true
+            let delta = (r_req - p_r) + 0.00002f32
+            let wd0 = weld_ids[i0].to_u64()
+            let wd1 = weld_ids[i1].to_u64()
+            let wd2 = weld_ids[i2].to_u64()
+            if delta > weld_push[wd0] { weld_push[wd0] = delta }
+            if delta > weld_push[wd1] { weld_push[wd1] = delta }
+            if delta > weld_push[wd2] { weld_push[wd2] = delta }
+        }
+    }
+    any_bad
+}
+
+/// Evaluate exact DQS + triangle-chord-safe pen/paper soft-tissue contact conformity + welded normals for one fractional frame `f_pos`.
 /// Matches `src/handwriting_synth/hand_mesh.py:deform_hand_mesh` line-for-line!
 priv fn deform_hand_pose_v2(
     asset: HandAssetV2,
@@ -536,9 +651,9 @@ priv fn deform_hand_pose_v2(
         bone_mids.push(lms[base_j + 2u64].lerp(lms[base_j + 3u64], 0.5))
     }
 
-    // 4. Evaluate DQS + analytic pen/paper soft-tissue contact conformity per vertex
+    // 4a. Evaluate DQS + Pass 1 vertex-level pen conformity in canonical right-hand space
     let nv = asset.num_verts
-    let pos_out = Vec.with_capacity<bloodshot.V3>(nv)
+    let pos_c = Vec.with_capacity<bloodshot.V3>(nv)
     for i in 0..nv {
         let p0_raw = asset.rest_pos[i]
         let p0 = v(p0_raw.x * sx, p0_raw.y * sy, p0_raw.z * sz)
@@ -577,33 +692,14 @@ priv fn deform_hand_pose_v2(
         let p_rot = p0.add(rv.cross(rv.cross(p0).add(p0.mul(br_w))).mul(2.0))
         let pw = p_rot.add(t_vec)
 
-        // Pen barrel soft-tissue pad conformity against exact upper envelope of Bloodshot's 5-part pen
+        // Pass 1: Vertex-level soft-tissue pad conformity against exact upper envelope (+0.14 mm)
         let rel_pen = pw.sub(tip_c)
         let s_al = rel_pen.dot(ax_c)
         if s_al >= 0.002 && s_al <= pen_length - 0.002 {
             let proj = tip_c.add(ax_c.mul(s_al))
             let radial = pw.sub(proj)
             let r_dist = radial.length()
-            let r_loc = if s_al < 0.0080 {
-                pen_radius * 0.46 * ui.clamp01(s_al / 0.0080)
-            } else if s_al < 0.0129 {
-                pen_radius * (0.46 + 0.10 * (s_al - 0.0080) / 0.0049)
-            } else if s_al < 0.01808 {
-                pen_radius * (0.56 + 0.28 * (s_al - 0.0129) / 0.00518)
-            } else if s_al < 0.0215 {
-                pen_radius * (0.84 + 0.16 * (s_al - 0.01808) / 0.00342)
-            } else if s_al < 0.02582 {
-                pen_radius * (1.00 + 0.071 * (s_al - 0.0215) / 0.00432)
-            } else if s_al < 0.0395 {
-                pen_radius * (1.071 + 0.0204 * (s_al - 0.02582) / 0.01368)
-            } else if s_al < 0.05318 {
-                pen_radius * (1.0914 - 0.0306 * (s_al - 0.0395) / 0.01368)
-            } else if s_al < 0.0575 {
-                pen_radius * (1.0608 - 0.0608 * (s_al - 0.05318) / 0.00432)
-            } else {
-                pen_radius * 1.00
-            }
-            let r_clear = r_loc + 0.00035
+            let r_clear = pen_env_radius(s_al, pen_radius, pen_length) + 0.00014f32
             if r_dist < r_clear {
                 let b_mid = bone_mids[bi0]
                 let b_rel0 = b_mid.sub(proj)
@@ -615,23 +711,75 @@ priv fn deform_hand_pose_v2(
                 pw = proj.add(out_dir.mul(r_clear))
             }
         }
+        pos_c.push(pw)
+    }
 
-        // Paper plane soft-tissue cushion floor (y >= 0.00025 m strictly)
-        let y_floor = 0.00025f32
-        let y_soft = 0.00180f32
+    // 4b. Pass 2: Exact triangle-chord safety guarantee (matches hand_mesh.py line-for-line!)
+    let hint = if std.f32.abs(ax_c.x) < 0.85 { v(1.0, 0.0, 0.0) } else { v(0.0, 0.0, 1.0) }
+    let e2_p = unit_safe(hint.sub(ax_c.mul(hint.dot(ax_c))))
+    let e3_p = unit_safe(ax_c.cross(e2_p))
+    let r_broad = pen_radius * 1.15 + 0.003f32
+    let c_tri_min = 0.00010f32
+    let nw = asset.num_welds
+
+    let s_t = Vec.with_capacity<f32>(nv)
+    let x_t = Vec.with_capacity<f32>(nv)
+    let y_t = Vec.with_capacity<f32>(nv)
+    let r_t = Vec.with_capacity<f32>(nv)
+    for _ in 0..nv { s_t.push(0.0); x_t.push(0.0); y_t.push(0.0); r_t.push(0.0) }
+    let weld_push = Vec.with_capacity<f32>(nw)
+    for _ in 0..nw { weld_push.push(0.0) }
+
+    for _ in 0..4u64 {
+        for i in 0..nv {
+            let rel_i = pos_c[i].sub(tip_c)
+            let si = rel_i.dot(ax_c)
+            let xi = rel_i.dot(e2_p)
+            let yi = rel_i.dot(e3_p)
+            s_t[i] = si; x_t[i] = xi; y_t[i] = yi
+            r_t[i] = std.f32.sqrt(xi * xi + yi * yi)
+        }
+        for j in 0..nw { weld_push[j] = 0.0 }
+        let bad_hd = accumulate_tri_chord_push(
+            asset.tris_hd.view_of(), asset.weld_ids.view_of(),
+            s_t.view_of(), x_t.view_of(), y_t.view_of(), r_t.view_of(),
+            pen_radius, pen_length, c_tri_min, r_broad, mut weld_push
+        )
+        let bad_nl = accumulate_tri_chord_push(
+            asset.tris_nl.view_of(), asset.weld_ids.view_of(),
+            s_t.view_of(), x_t.view_of(), y_t.view_of(), r_t.view_of(),
+            pen_radius, pen_length, c_tri_min, r_broad, mut weld_push
+        )
+        if !bad_hd && !bad_nl { break }
+        for i in 0..nv {
+            let push = weld_push[asset.weld_ids[i].to_u64()]
+            if push > 0.0 {
+                let proj_i = tip_c.add(ax_c.mul(s_t[i]))
+                let rad_i = pos_c[i].sub(proj_i)
+                let rd_i = rad_i.length()
+                let rdir_i = if rd_i > 1.0e-9 { rad_i.mul(1.0 / rd_i) } else { e2_p }
+                pos_c[i] = proj_i.add(rdir_i.mul(rd_i + push))
+            }
+        }
+    }
+
+    // 4c. Paper plane soft-tissue cushion floor (y >= 0.08 mm strictly) + left-hand X mirror
+    let pos_out = Vec.with_capacity<bloodshot.V3>(nv)
+    let y_floor = 0.00008f32
+    let y_soft = 0.00100f32
+    for i in 0..nv {
+        let pw = pos_c[i]
         if pw.y < y_soft {
             let tc = std.num.min<f32>(2.0, std.num.max<f32>(0.0, (y_soft - pw.y) / (y_soft - y_floor)))
             let rem = std.num.max<f32>(0.0, 1.0 - 0.5 * tc)
-            let lifted = y_floor + 0.00025 * rem * rem
+            let lifted = y_floor + 0.00010 * rem * rem
             let ny_v = if pw.y > lifted { pw.y } else { lifted }
             pw = v(pw.x, if ny_v < y_floor { y_floor } else { ny_v }, pw.z)
         }
-
         pos_out.push(if left_handed { v(-pw.x, pw.y, pw.z) } else { pw })
     }
 
     // 5. Accumulate smooth welded vertex normals across forearm + hand + nails
-    let nw = asset.num_welds
     let w_nrm = Vec.with_capacity<bloodshot.V3>(nw)
     for _ in 0..nw { w_nrm.push(v(0.0, 0.0, 0.0)) }
 

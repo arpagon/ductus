@@ -1299,6 +1299,12 @@ def prepare_hand_assets(mh_dir: Path, out_dir: Path) -> None:
         b_idx4[i] = order.astype(np.uint32)
         b_wt4[i] = ws.astype(np.float32)
 
+    # Apply smooth C2 anatomical fingertip pad rounding (softens MakeHuman distal wedges/beaks
+    # into rounded human fingertip pads while keeping nail plates & UV/wrist seams flush!)
+    V_final = _polish_fingertip_pads(
+        V_final, part_final, b_idx4, b_wt4.astype(np.float64), an_orig, an_rots
+    )
+
     tris_fa_arr = np.array(tris_forearm, dtype=np.uint32)
     tris_hd_arr = np.array(tris_hand, dtype=np.uint32)
     tris_nl_arr = np.array(tris_nails, dtype=np.uint32)
@@ -1415,6 +1421,151 @@ def prepare_hand_assets(mh_dir: Path, out_dir: Path) -> None:
     )
 
 
+def _smoothstep(e0: float, e1: float, x: np.ndarray) -> np.ndarray:
+    t = np.clip((x - e0) / max(e1 - e0, 1e-12), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _polish_fingertip_pads(
+    rest_pos: np.ndarray,
+    part_ids: np.ndarray,
+    bone_indices: np.ndarray,
+    bone_weights: np.ndarray,
+    rest_origins: np.ndarray,
+    rest_rots: np.ndarray,
+) -> np.ndarray:
+    """Smooth C2 anatomical fingertip pad rounding in canonical distal bone frames.
+
+    MakeHuman hm08's raw distal phalanges taper sharply upward on the palmar underside
+    (forming beak-like wedges on fingers II-V and an overly elongated tapered thumb tip).
+    This C2 sculpt:
+      1. Gently rounds excess distal beak length identically on skin & nail vertices
+         (keeping nail-bed boundary continuity at ~0.00-0.10 mm with zero stretching).
+      2. Plumps the soft palmar fingertip cushion strictly below each digit's nail border
+         (zero shift on dorsal nail plates or nail-bed border vertices).
+      3. Preserves exact UV-seam and wrist-seam weld identity (`0.000000 mm` seam gap).
+    """
+    P = rest_pos.astype(np.float64).copy()
+    # (bone_idx, z_start_mm, z_max_raw_mm, z_pull_mm, pulp_dy_mm, width_boost, y_fade_hi_mm)
+    # y_fade_hi_mm is strictly below each digit's nail-plate minimum Y (thumb: +0.33, index: +2.15,
+    # middle: +4.20, ring: +3.44, pinky: +3.27) so both skin nail-border and nail plate get
+    # IDENTICAL dx=0, dy=0 and identical monotonic dz -> zero nail-border step or detachment!
+    specs = [
+        (4, 18.0, 34.76, 3.8, 1.30, 0.10, 0.10),   # thumb (nail y >= +0.33 mm)
+        (7, 8.5, 19.90, 0.8, 1.75, 0.08, 1.85),    # index (nail y >= +2.15 mm)
+        (10, 9.5, 21.24, 1.2, 2.00, 0.08, 3.00),   # middle (nail y >= +4.20 mm)
+        (13, 9.5, 21.50, 1.9, 2.20, 0.10, 2.70),   # ring (nail y >= +3.44 mm)
+        (16, 7.0, 17.18, 1.2, 1.90, 0.11, 2.60),   # pinky (nail y >= +3.27 mm)
+    ]
+    for b_idx, z0_mm, zmax_mm, z_pull_mm, pulp_dy_mm, w_boost, y_hi in specs:
+        w_b = np.sum(np.where(bone_indices == b_idx, bone_weights, 0.0), axis=1)
+        m = w_b > 0.01
+        if not np.any(m):
+            continue
+        o = rest_origins[b_idx]
+        R = rest_rots[b_idx]  # columns: X_rad, Y_dors, Z_dist
+        loc = (P[m] - o[None, :]) @ R * 1e3
+        x, y, z = loc[:, 0], loc[:, 1], loc[:, 2]
+
+        t_z = np.clip((z - z0_mm) / max(zmax_mm - z0_mm, 1e-6), 0.0, 1.2)
+        s_z = _smoothstep(0.0, 1.0, t_z)
+
+        # 1. Monotonic axial tip rounding (shared identically across skin + nail!)
+        dz = -z_pull_mm * (s_z ** 1.35)
+
+        # Strict C2 fade strictly to 0.0 at y >= y_hi (always y_lo < y_hi!) so nail border stays 100% flush!
+        y_lo = y_hi - 2.6
+        palmar_fade = np.where(part_ids[m] == 2, 0.0, 1.0 - _smoothstep(y_lo, y_hi, y))
+
+        # 2. Gentle distal palmar-lateral fullness (fades strictly to 0 before nail border!)
+        lat_env = _smoothstep(0.25, 0.85, t_z) * (1.0 - 0.12 * _smoothstep(0.92, 1.05, t_z))
+        dx = x * (w_boost * lat_env * palmar_fade)
+
+        # 3. Rounded palmar fingertip pulp cushion (fades strictly to 0 before nail border!)
+        dome_z = _smoothstep(0.10, 0.60, t_z) * (1.0 - 0.30 * _smoothstep(0.90, 1.06, t_z))
+        r_x_norm = np.abs(x) / max(float(np.percentile(np.abs(x), 95)), 4.0)
+        dome_x = np.cos(np.clip(r_x_norm, 0.0, 1.0) * 0.42 * math.pi) ** 1.25
+        dy = -pulp_dy_mm * dome_z * dome_x * palmar_fade
+
+        blend = _smoothstep(0.05, 0.65, w_b[m])
+        loc_new = np.column_stack([x + blend * dx, y + blend * dy, z + blend * dz])
+        P[m] = o[None, :] + (loc_new * 1e-3) @ R.T
+    return P
+
+
+RAW_HM08_BIN_SHA256 = "f076111719c1d1c2d71970400f8ca8ccc85a22ff78075960124f14e1871be763"
+
+
+def polish_pads_from_bin(bin_path: Path, out_dir: Path, tex_size: int = 1024) -> None:
+    """Deterministically apply `_polish_fingertip_pads` to the committed raw hm08 `mh_hand_v2.bin` and re-bake maps."""
+    from handwriting_synth.hand_mesh import load_hand_rest_asset
+
+    raw_bytes = bin_path.read_bytes()
+    cur_sha = hashlib.sha256(raw_bytes).hexdigest()
+    if cur_sha != RAW_HM08_BIN_SHA256:
+        raise RuntimeError(
+            f"Refusing to double-apply pad polish: {bin_path} sha256={cur_sha[:16]}... "
+            f"does not match raw hm08 baseline {RAW_HM08_BIN_SHA256[:16]}..."
+        )
+    asset = load_hand_rest_asset(bin_path)
+    V_new = _polish_fingertip_pads(
+        asset.rest_pos,
+        asset.part_ids,
+        asset.bone_indices,
+        asset.bone_weights,
+        asset.rest_origins,
+        asset.rest_rots,
+    )
+
+    buf = bytearray()
+    buf += struct.pack(
+        "<8I2f6I",
+        HAND_ASSET_MAGIC,
+        HAND_ASSET_VERSION,
+        asset.num_verts,
+        asset.num_welds,
+        asset.num_bones,
+        len(asset.tris_forearm),
+        len(asset.tris_hand),
+        len(asset.tris_nails),
+        float(asset.ref_hand_length_m),
+        float(asset.ref_hand_breadth_m),
+        0, 0, 0, 0, 0, 0,
+    )
+    for b in range(asset.num_bones):
+        o = asset.rest_origins[b]
+        R = asset.rest_rots[b]
+        buf += struct.pack(
+            "<12f",
+            float(o[0]), float(o[1]), float(o[2]),
+            float(R[0, 0]), float(R[1, 0]), float(R[2, 0]),
+            float(R[0, 1]), float(R[1, 1]), float(R[2, 1]),
+            float(R[0, 2]), float(R[1, 2]), float(R[2, 2]),
+        )
+    for i in range(asset.num_verts):
+        buf += struct.pack(
+            "<5f2I",
+            float(V_new[i, 0]), float(V_new[i, 1]), float(V_new[i, 2]),
+            float(asset.uvs[i, 0]), float(asset.uvs[i, 1]),
+            int(asset.part_ids[i]), int(asset.weld_ids[i]),
+        )
+    for i in range(asset.num_verts):
+        buf += struct.pack(
+            "<4I4f",
+            int(asset.bone_indices[i, 0]), int(asset.bone_indices[i, 1]),
+            int(asset.bone_indices[i, 2]), int(asset.bone_indices[i, 3]),
+            float(asset.bone_weights[i, 0]), float(asset.bone_weights[i, 1]),
+            float(asset.bone_weights[i, 2]), float(asset.bone_weights[i, 3]),
+        )
+    for arr in (asset.tris_forearm, asset.tris_hand, asset.tris_nails):
+        buf += arr.astype("<u4").tobytes()
+
+    bin_path.write_bytes(bytes(buf))
+    new_sha = hashlib.sha256(bytes(buf)).hexdigest()
+    print(f"Polished fingertip pads in {bin_path} ({len(buf)/1024:.1f} KB, sha256={new_sha[:16]}...)")
+    retexture_from_bin(bin_path, out_dir, tex_size=tex_size)
+
+
 def retexture_from_bin(bin_path: Path, out_dir: Path, tex_size: int = 1024) -> None:
     """Deterministically re-bake regional skin & nail PBR maps directly from `mh_hand_v2.bin`."""
     from handwriting_synth.hand_mesh import load_hand_rest_asset
@@ -1440,7 +1591,9 @@ def retexture_from_bin(bin_path: Path, out_dir: Path, tex_size: int = 1024) -> N
 
 
 if __name__ == "__main__":
-    if "--retexture-from-bin" in sys.argv:
+    if "--polish-pads-from-bin" in sys.argv:
+        polish_pads_from_bin(EXP_ROOT / "assets" / "hand" / "mh_hand_v2.bin", EXP_ROOT / "assets" / "hand")
+    elif "--retexture-from-bin" in sys.argv:
         retexture_from_bin(EXP_ROOT / "assets" / "hand" / "mh_hand_v2.bin", EXP_ROOT / "assets" / "hand")
     else:
         prepare_hand_assets(EXP_ROOT / "third_party" / "makehuman", EXP_ROOT / "assets" / "hand")

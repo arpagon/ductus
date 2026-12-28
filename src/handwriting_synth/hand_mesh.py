@@ -512,6 +512,125 @@ def _seg_tri_intersect_batch(
     return hit
 
 
+def _pt_tri_dist_sq_batch(
+    p: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray
+) -> np.ndarray:
+    """Vectorized Ericson ClosestPtPointTriangle squared Euclidean distance for (M, 3) pairs."""
+    ab = b - a
+    ac = c - a
+    ap = p - a
+    d1 = np.sum(ab * ap, axis=1)
+    d2 = np.sum(ac * ap, axis=1)
+    bp = p - b
+    d3 = np.sum(ab * bp, axis=1)
+    d4 = np.sum(ac * bp, axis=1)
+    cp = p - c
+    d5 = np.sum(ab * cp, axis=1)
+    d6 = np.sum(ac * cp, axis=1)
+    vc = d1 * d4 - d3 * d2
+    vb = d5 * d2 - d1 * d6
+    va = d3 * d6 - d5 * d4
+    denom = 1.0 / np.maximum(va + vb + vc, 1e-18)
+    v_b = vb * denom
+    w_b = vc * denom
+    q = a + v_b[:, None] * ab + w_b[:, None] * ac
+    m_a = (d1 <= 0.0) & (d2 <= 0.0)
+    q = np.where(m_a[:, None], a, q)
+    m_b = (d3 >= 0.0) & (d4 <= d3)
+    q = np.where(m_b[:, None], b, q)
+    m_c = (d6 >= 0.0) & (d5 <= d6)
+    q = np.where(m_c[:, None], c, q)
+    m_ab = (vc <= 0.0) & (d1 >= 0.0) & (d3 <= 0.0)
+    t_ab = d1 / np.maximum(d1 - d3, 1e-18)
+    q = np.where(m_ab[:, None], a + t_ab[:, None] * ab, q)
+    m_ac = (vb <= 0.0) & (d2 >= 0.0) & (d6 <= 0.0)
+    t_ac = d2 / np.maximum(d2 - d6, 1e-18)
+    q = np.where(m_ac[:, None], a + t_ac[:, None] * ac, q)
+    m_bc = (va <= 0.0) & ((d4 - d3) >= 0.0) & ((d5 - d6) >= 0.0)
+    t_bc = (d4 - d3) / np.maximum((d4 - d3) + (d5 - d6), 1e-18)
+    q = np.where(m_bc[:, None], b + t_bc[:, None] * (c - b), q)
+    diff = p - q
+    return np.sum(diff * diff, axis=1)
+
+
+def _seg_seg_dist_sq_batch(
+    p1: np.ndarray, q1: np.ndarray, p2: np.ndarray, q2: np.ndarray
+) -> np.ndarray:
+    """Vectorized Ericson ClosestPtSegmentSegment squared Euclidean distance for (M, 3) pairs."""
+    d1 = q1 - p1
+    d2 = q2 - p2
+    r = p1 - p2
+    a = np.sum(d1 * d1, axis=1)
+    e = np.sum(d2 * d2, axis=1)
+    f = np.sum(d2 * r, axis=1)
+    c = np.sum(d1 * r, axis=1)
+    b = np.sum(d1 * d2, axis=1)
+    denom = a * e - b * b
+    s = np.where(denom > 1e-16, np.clip((b * f - c * e) / np.maximum(denom, 1e-16), 0.0, 1.0), 0.0)
+    t = (b * s + f) / np.maximum(e, 1e-16)
+    t_lo = t < 0.0
+    t_hi = t > 1.0
+    t = np.clip(t, 0.0, 1.0)
+    s = np.where(t_lo, np.clip(-c / np.maximum(a, 1e-16), 0.0, 1.0), s)
+    s = np.where(t_hi, np.clip((b - c) / np.maximum(a, 1e-16), 0.0, 1.0), s)
+    c1 = p1 + s[:, None] * d1
+    c2 = p2 + t[:, None] * d2
+    diff = c1 - c2
+    return np.sum(diff * diff, axis=1)
+
+
+def exact_tri_mesh_min_distance(
+    P_a: np.ndarray,
+    tris_a: np.ndarray,
+    P_b: np.ndarray,
+    tris_b: np.ndarray,
+) -> float:
+    """Exact 3D minimum Euclidean surface-to-surface distance (meters) between two non-intersecting triangle meshes."""
+    if len(tris_a) == 0 or len(tris_b) == 0:
+        return 999.0
+    va = P_a[tris_a]  # (Na, 3, 3)
+    vb = P_b[tris_b]  # (Nb, 3, 3)
+    a_min, a_max = va.min(axis=1), va.max(axis=1)
+    b_min, b_max = vb.min(axis=1), vb.max(axis=1)
+
+    # Fast exact vertex-vertex upper bound for aggressive AABB pruning
+    ua = np.unique(tris_a)
+    ub_v = np.unique(tris_b)
+    d_vv = np.linalg.norm(P_a[ua][:, None, :] - P_b[ub_v][None, :, :], axis=2)
+    ub = float(np.min(d_vv))
+
+    dx = np.maximum(0.0, np.maximum(a_min[:, None, 0] - b_max[None, :, 0], b_min[None, :, 0] - a_max[:, None, 0]))
+    dy = np.maximum(0.0, np.maximum(a_min[:, None, 1] - b_max[None, :, 1], b_min[None, :, 1] - a_max[:, None, 1]))
+    dz = np.maximum(0.0, np.maximum(a_min[:, None, 2] - b_max[None, :, 2], b_min[None, :, 2] - a_max[:, None, 2]))
+    lb = np.sqrt(dx * dx + dy * dy + dz * dz)
+    ia, ib = np.where(lb <= ub + 1e-6)
+    if len(ia) == 0:
+        return ub
+
+    A0, A1, A2 = va[ia, 0], va[ia, 1], va[ia, 2]
+    B0, B1, B2 = vb[ib, 0], vb[ib, 1], vb[ib, 2]
+    d2 = np.minimum.reduce(
+        [
+            _pt_tri_dist_sq_batch(A0, B0, B1, B2),
+            _pt_tri_dist_sq_batch(A1, B0, B1, B2),
+            _pt_tri_dist_sq_batch(A2, B0, B1, B2),
+            _pt_tri_dist_sq_batch(B0, A0, A1, A2),
+            _pt_tri_dist_sq_batch(B1, A0, A1, A2),
+            _pt_tri_dist_sq_batch(B2, A0, A1, A2),
+            _seg_seg_dist_sq_batch(A0, A1, B0, B1),
+            _seg_seg_dist_sq_batch(A0, A1, B1, B2),
+            _seg_seg_dist_sq_batch(A0, A1, B2, B0),
+            _seg_seg_dist_sq_batch(A1, A2, B0, B1),
+            _seg_seg_dist_sq_batch(A1, A2, B1, B2),
+            _seg_seg_dist_sq_batch(A1, A2, B2, B0),
+            _seg_seg_dist_sq_batch(A2, A0, B0, B1),
+            _seg_seg_dist_sq_batch(A2, A0, B1, B2),
+            _seg_seg_dist_sq_batch(A2, A0, B2, B0),
+        ]
+    )
+    return float(np.sqrt(min(ub * ub, float(np.min(d2)))))
+
+
 def count_tri_tri_intersections(
     P_a: np.ndarray,
     tris_a: np.ndarray,
@@ -758,8 +877,11 @@ def deform_hand_mesh(
     hand_length_m: float,
     hand_breadth_m: float,
     left_handed: bool = False,
+    vertex_clearance_m: float = 0.00014,
+    tri_min_clearance_m: float = 0.00010,
+    tri_chord_iters: int = 4,
 ) -> PosedHandMesh:
-    """Deform canonical rest hand+forearm+nails using DQS + soft-tissue pen/paper conformity."""
+    """Deform canonical rest hand+forearm+nails using DQS + triangle-chord-safe pen/paper conformity."""
     qrs, qds, pose_orig = compute_bone_dqs_for_pose(
         asset=asset,
         landmarks_22=landmarks_22,
@@ -819,15 +941,14 @@ def deform_hand_mesh(
         tip_c[0] = -tip_c[0]
         ax_c[0] = -ax_c[0]
 
-    # 1. Pen barrel soft-tissue pad conformity against exact upper envelope of Bloodshot's 5-part pen
+    # 1a. Pass 1: Vertex-level soft-tissue pad conformity against exact upper envelope of Bloodshot's 5-part pen
     rel_pen = P - tip_c[None, :]
     s_along = np.sum(rel_pen * ax_c[None, :], axis=1)
     proj = tip_c[None, :] + s_along[:, None] * ax_c[None, :]
     radial = P - proj
     r_dist = np.linalg.norm(radial, axis=1)
     r_local_pen = pen_envelope_radius(s_along, pen_radius_m, pen_length_m)
-    # +0.35 mm vertex clearance guarantees strictly positive continuous triangle clearance (covers chord sagitta)
-    r_clear = r_local_pen + 0.00035
+    r_clear = r_local_pen + float(vertex_clearance_m)
 
     lms_c = landmarks_22.astype(np.float64).copy()
     pn_c = palm_normal.astype(np.float64).copy()
@@ -861,14 +982,58 @@ def deform_hand_mesh(
         out_dir = blended / np.maximum(np.linalg.norm(blended, axis=1, keepdims=True), 1e-9)
         P[pen_hit] = proj[pen_hit] + r_clear[pen_hit, None] * out_dir[pen_hit]
 
-    # 2. Paper plane soft-tissue cushion floor (y >= 0.00025 m strictly -> 0 paper interpenetration)
-    y_floor = 0.00025
-    y_soft = 0.00180
+    # 1b. Pass 2: Exact triangle-chord safety guarantee (matches `handwriting_studio.blood` line-for-line!)
+    # Locally lifts ONLY vertices belonging to triangles whose chord/interior dips inside
+    # `pen_envelope_radius(p_s) + tri_min_clearance_m` (indexed by `weld_ids` so UV/wrist seams stay 0.0 mm!).
+    if tri_chord_iters > 0 and tri_min_clearance_m > 0.0:
+        hint = np.array([1.0, 0.0, 0.0], dtype=np.float64) if abs(ax_c[0]) < 0.85 else np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        e2 = _unit(hint - np.dot(hint, ax_c) * ax_c)
+        e3 = _unit(np.cross(ax_c, e2))
+        tris_chk = np.vstack([asset.tris_hand, asset.tris_nails])
+        r_broad = pen_radius_m * 1.15 + 0.003
+        for _ in range(int(tri_chord_iters)):
+            rel_t = P - tip_c[None, :]
+            s_t = rel_t @ ax_c
+            xy_t = np.column_stack([rel_t @ e2, rel_t @ e3])
+            r_t = np.linalg.norm(xy_t, axis=1)
+            t0, t1, t2 = tris_chk[:, 0], tris_chk[:, 1], tris_chk[:, 2]
+            s_lo = np.minimum(np.minimum(s_t[t0], s_t[t1]), s_t[t2])
+            s_hi = np.maximum(np.maximum(s_t[t0], s_t[t1]), s_t[t2])
+            r_lo = np.minimum(np.minimum(r_t[t0], r_t[t1]), r_t[t2])
+            cand = (s_hi >= 0.002) & (s_lo <= pen_length_m - 0.002) & (r_lo < r_broad)
+            if not np.any(cand):
+                break
+            ct = tris_chk[cand]
+            w0, w1, w2 = _closest_pt_on_tri_to_origin_2d(xy_t[ct[:, 0]], xy_t[ct[:, 1]], xy_t[ct[:, 2]])
+            p_xy = w0[:, None] * xy_t[ct[:, 0]] + w1[:, None] * xy_t[ct[:, 1]] + w2[:, None] * xy_t[ct[:, 2]]
+            p_s = w0 * s_t[ct[:, 0]] + w1 * s_t[ct[:, 1]] + w2 * s_t[ct[:, 2]]
+            p_r = np.linalg.norm(p_xy, axis=1)
+            r_req = pen_envelope_radius(p_s, pen_radius_m, pen_length_m) + float(tri_min_clearance_m)
+            bad = (p_s >= 0.002) & (p_s <= pen_length_m - 0.002) & (p_r < r_req)
+            if not np.any(bad):
+                break
+            deficit = (r_req[bad] - p_r[bad]) + 2.0e-5
+            weld_push = np.zeros(asset.num_welds, dtype=np.float64)
+            bt = ct[bad]
+            for c_i in range(3):
+                np.maximum.at(weld_push, asset.weld_ids[bt[:, c_i]], deficit)
+            v_push = weld_push[asset.weld_ids]
+            pm = v_push > 0.0
+            if np.any(pm):
+                proj_pm = tip_c[None, :] + s_t[pm, None] * ax_c[None, :]
+                rad_pm = P[pm] - proj_pm
+                rd_pm = np.linalg.norm(rad_pm, axis=1)
+                rdir_pm = rad_pm / np.maximum(rd_pm[:, None], 1e-9)
+                P[pm] = proj_pm + (rd_pm + v_push[pm])[:, None] * rdir_pm
+
+    # 2. Paper plane soft-tissue cushion floor (y >= 0.08 mm strictly -> 0 paper interpenetration, flush ulnar support)
+    y_floor = 0.00008
+    y_soft = 0.00100
     low = P[:, 1] < y_soft
     if np.any(low):
         yl = P[low, 1]
         t_c = np.clip((y_soft - yl) / (y_soft - y_floor), 0.0, 2.0)
-        P[low, 1] = np.maximum(yl, y_floor + 0.00025 * np.maximum(0.0, 1.0 - 0.5 * t_c) ** 2)
+        P[low, 1] = np.maximum(yl, y_floor + 0.00010 * np.maximum(0.0, 1.0 - 0.5 * t_c) ** 2)
         P[low, 1] = np.maximum(P[low, 1], y_floor)
 
     # Mirror back X for left-handed writers & flip triangle winding!
@@ -931,16 +1096,20 @@ def evaluate_surface_metrics(
     }
 
     digit_vert_masks = {}
+    digit_nail_masks = {}
     for d, bs in digit_bone_map.items():
         w_tot = np.zeros(asset.num_verts, dtype=np.float64)
         for b in bs:
             for s in range(4):
                 w_tot += np.where(asset.bone_indices[:, s] == b, asset.bone_weights[:, s], 0.0)
         digit_vert_masks[d] = (asset.part_ids == 1) & (w_tot > 0.65)
+        digit_nail_masks[d] = (asset.part_ids == 2) & (w_tot > 0.65)
 
     min_y_all_mm = 1e9
     down_min_ys_mm: List[float] = []
     up_min_ys_mm: List[float] = []
+    up_high_min_ys_mm: List[float] = []
+    down_low_bones: Dict[int, int] = {}
     paper_pen_verts_total = 0
 
     min_pen_vert_signed_mm = 1e9
@@ -957,6 +1126,9 @@ def evaluate_surface_metrics(
     web_gaps_mm: List[float] = []
 
     digit_gaps_mm: Dict[str, List[float]] = {d: [] for d in active_digits}
+    digit_tri_gaps_mm: Dict[str, List[float]] = {d: [] for d in active_digits}
+    digit_exact_mesh_gaps_mm: Dict[str, List[float]] = {d: [] for d in active_digits}
+    digit_nail_gaps_mm: Dict[str, List[float]] = {d: [] for d in active_digits}
     lm_surface_dists_mm: List[float] = []
 
     # Actually measured M1 accumulators across posed frames
@@ -1005,13 +1177,18 @@ def evaluate_surface_metrics(
             m1_degen_tris_total += s_m1["degenerate_tris"]
             m1_finite_all = m1_finite_all and s_m1["finite_ok"]
 
-        # M2: Paper clearance (overall + down vs up strokes)
-        min_y_f = float(np.min(P[:, 1])) * 1e3
+        # M2: Paper clearance (overall + down vs up strokes + peak lift tip_y >= 3mm)
+        low_vi = int(np.argmin(P[:, 1]))
+        min_y_f = float(P[low_vi, 1]) * 1e3
         min_y_all_mm = min(min_y_all_mm, min_y_f)
         if fr.pen_down:
             down_min_ys_mm.append(min_y_f)
+            lb = int(asset.bone_indices[low_vi, 0])
+            down_low_bones[lb] = down_low_bones.get(lb, 0) + 1
         else:
             up_min_ys_mm.append(min_y_f)
+            if float(fr.pen_tip[1]) * 1e3 >= 3.0:
+                up_high_min_ys_mm.append(min_y_f)
         paper_pen_verts_total += int(np.sum(P[:, 1] < 0.0))
 
         # M3: Independent triangle-level + pen-axis + exact tri-tri vs exact rendered Bloodshot pen profile
@@ -1045,18 +1222,57 @@ def evaluate_surface_metrics(
                 tri_tri_hit_frames += 1
                 max_tri_tri_pairs = max(max_tri_tri_pairs, pen_m["tri_tri_intersecting_pairs"])
 
-        # Active digit contact gap against exact rendered pen profile
+        # Active digit contact gap: vertex-only (M3b compat), continuous triangle-to-profile (all frames),
+        # exact 3D triangle-to-5-part-pen-mesh (strided frames), and active nail clearance!
+        ax = _unit(fr.pen_axis.astype(np.float64))
+        e2_raw = fr.pen_right.astype(np.float64) - np.dot(fr.pen_right, ax) * ax
+        e2 = _unit(e2_raw) if float(np.dot(e2_raw, e2_raw)) > 1e-12 else _unit(np.cross(ax, np.array([0.0, 0.0, 1.0])))
+        e3 = _unit(np.cross(ax, e2))
         rel = P - fr.pen_tip[None, :]
-        s_al = np.sum(rel * fr.pen_axis[None, :], axis=1)
-        proj = fr.pen_tip[None, :] + s_al[:, None] * fr.pen_axis[None, :]
-        r_d = np.linalg.norm(P - proj, axis=1)
+        s_al = rel @ ax
+        xy_v = np.column_stack([rel @ e2, rel @ e3])
+        r_d = np.linalg.norm(xy_v, axis=1)
         r_pen_act = exact_rendered_pen_radius_profile(s_al, pen_radius_m, pen_length_m, pen_type)
         signed_mm = (r_d - r_pen_act) * 1e3
+
+        th = mesh.tris_hand
+        w0, w1, w2 = _closest_pt_on_tri_to_origin_2d(xy_v[th[:, 0]], xy_v[th[:, 1]], xy_v[th[:, 2]])
+        p_xy = w0[:, None] * xy_v[th[:, 0]] + w1[:, None] * xy_v[th[:, 1]] + w2[:, None] * xy_v[th[:, 2]]
+        p_s = w0 * s_al[th[:, 0]] + w1 * s_al[th[:, 1]] + w2 * s_al[th[:, 2]]
+        p_r = np.linalg.norm(p_xy, axis=1)
+        p_ract = exact_rendered_pen_radius_profile(p_s, pen_radius_m, pen_length_m, pen_type)
+        tri_signed_mm = (p_r - p_ract) * 1e3
+
+        pen_P_m = None
+        pen_T_grip = None
+        if do_tt:
+            pen_P_m, pen_T_all = build_exact_pen_triangle_mesh(
+                fr.pen_tip, ax, e2, pen_radius_m, pen_length_m, pen_type
+            )
+            ps_pen = (
+                ((pen_P_m[pen_T_all[:, 0]] - fr.pen_tip) @ ax)
+                + ((pen_P_m[pen_T_all[:, 1]] - fr.pen_tip) @ ax)
+                + ((pen_P_m[pen_T_all[:, 2]] - fr.pen_tip) @ ax)
+            ) / 3.0
+            pen_T_grip = pen_T_all[(ps_pen >= 0.008) & (ps_pen <= 0.075)]
+
         for d in active_digits:
             m_d = digit_vert_masks[d] & (s_al >= 0.012) & (s_al <= 0.065)
             if np.any(m_d):
-                gap_mm = float(np.min(np.maximum(0.0, signed_mm[m_d])))
-                digit_gaps_mm[d].append(gap_mm)
+                digit_gaps_mm[d].append(float(np.min(np.maximum(0.0, signed_mm[m_d]))))
+            tm_d = (
+                digit_vert_masks[d][th[:, 0]]
+                | digit_vert_masks[d][th[:, 1]]
+                | digit_vert_masks[d][th[:, 2]]
+            ) & (p_s >= 0.012) & (p_s <= 0.065)
+            if np.any(tm_d):
+                digit_tri_gaps_mm[d].append(float(np.min(np.maximum(0.0, tri_signed_mm[tm_d]))))
+                if do_tt and pen_P_m is not None and pen_T_grip is not None:
+                    d_exact = exact_tri_mesh_min_distance(P, th[tm_d], pen_P_m, pen_T_grip) * 1e3
+                    digit_exact_mesh_gaps_mm[d].append(d_exact)
+            nm_d = digit_nail_masks[d] & (s_al >= 0.012) & (s_al <= 0.065)
+            if np.any(nm_d):
+                digit_nail_gaps_mm[d].append(float(np.min(signed_mm[nm_d])))
 
         # M4: Distance from each of 21 hand landmarks to nearest skin vertex
         skin_P = P[asset.part_ids <= 1]
@@ -1086,6 +1302,8 @@ def evaluate_surface_metrics(
         "M2_down_min_y_mm": round(min(down_min_ys_mm), 4) if down_min_ys_mm else None,
         "M2_down_median_min_y_mm": round(float(np.median(down_min_ys_mm)), 4) if down_min_ys_mm else None,
         "M2_up_min_y_mm": round(min(up_min_ys_mm), 4) if up_min_ys_mm else None,
+        "M2_up_high_median_min_y_mm": round(float(np.median(up_high_min_ys_mm)), 4) if up_high_min_ys_mm else None,
+        "M2_down_lowest_bones": {str(k): v for k, v in sorted(down_low_bones.items())},
         "M2_paper_penetrating_verts": paper_pen_verts_total,
         "M3_axis_hit_frames": axis_hit_frames,
         "M3_max_axis_inside_mm": round(max_axis_inside_mm, 4),
@@ -1105,6 +1323,27 @@ def evaluate_surface_metrics(
                 "max": round(float(np.max(v)), 3) if v else None,
             }
             for d, v in digit_gaps_mm.items()
+        },
+        "M3_active_digit_tri_surface_gap_mm": {
+            d: {
+                "median": round(float(np.median(v)), 4) if v else None,
+                "p95": round(float(np.percentile(v, 95)), 4) if v else None,
+                "max": round(float(np.max(v)), 4) if v else None,
+            }
+            for d, v in digit_tri_gaps_mm.items()
+        },
+        "M3_active_digit_exact_pen_mesh_gap_mm": {
+            d: {
+                "frames": len(v),
+                "median": round(float(np.median(v)), 4) if v else None,
+                "p95": round(float(np.percentile(v, 95)), 4) if v else None,
+                "max": round(float(np.max(v)), 4) if v else None,
+            }
+            for d, v in digit_exact_mesh_gaps_mm.items()
+        },
+        "M3_active_digit_nail_min_gap_mm": {
+            d: round(float(np.min(v)), 3) if v else None
+            for d, v in digit_nail_gaps_mm.items()
         },
         "M4_landmark_to_surface_mm": {
             "min": round(float(np.min(lm_surface_dists_mm)), 3),
