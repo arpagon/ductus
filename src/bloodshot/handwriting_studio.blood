@@ -52,6 +52,32 @@ priv fn parse_u64_default(opt: Option<str>, fallback: u64) -> u64 {
     }
 }
 
+priv fn parse_f32_deg_default(opt: Option<str>, fallback: f32) -> f32 {
+    match opt {
+        .None => fallback
+        .Some(s) => {
+            let neg = false
+            let acc = 0i64
+            let any = false
+            for i in 0..s.len() {
+                let ch = s.byte(i)
+                if ch == 45u8 && !any {
+                    neg = true
+                } else if ch >= 48u8 && ch <= 57u8 {
+                    acc = acc * 10i64 + (ch - 48u8).to_i64()
+                    any = true
+                }
+            }
+            if any {
+                let v_out = acc.to_f32()
+                if neg { -v_out } else { v_out }
+            } else {
+                fallback
+            }
+        }
+    }
+}
+
 priv fn env_str(key: str) -> Option<str> needs { std.sys.Env } {
     std.sys.Env.var(key)
 }
@@ -180,6 +206,164 @@ priv fn mesh_pen_cap() -> bloodshot.Mesh3D {
         p(0.0, 0.0), p(0.90, 0.0), p(0.92, 0.45), p(0.82, 0.78),
         p(0.60, 0.96), p(0.0, 1.0)
     ], 24)
+}
+
+/// Extended opt-in: Extended bright metallic ballpoint nib along Y in [0, 1] (apex strictly at y = 0.0).
+priv fn mesh_extended_nib() -> bloodshot.Mesh3D {
+    bloodshot.Mesh3D.lathe([
+        p(0.0, 0.0), p(0.09, 0.03), p(0.11, 0.08), p(0.14, 0.14),
+        p(0.28, 0.36), p(0.46, 0.56), p(0.70, 0.58), p(0.84, 0.74),
+        p(0.98, 1.0), p(0.0, 1.0)
+    ], 28)
+}
+
+/// Extended opt-in: Long matte-satin black conical nose along Y in [0, 1].
+priv fn mesh_extended_cone() -> bloodshot.Mesh3D {
+    bloodshot.Mesh3D.lathe([
+        p(0.0, 0.0), p(0.25, 0.0), p(0.43, 0.25), p(0.64, 0.52),
+        p(0.86, 0.78), p(0.99, 0.95), p(1.0, 1.0), p(0.0, 1.0)
+    ], 32)
+}
+
+/// Extended opt-in: Smooth white lower barrel with crisp subtle trim grooves at both ends.
+priv fn mesh_extended_lower_barrel() -> bloodshot.Mesh3D {
+    bloodshot.Mesh3D.lathe([
+        p(0.0, 0.0), p(0.94, 0.0), p(0.98, 0.015), p(1.04, 0.12),
+        p(1.06, 0.50), p(1.03, 0.88), p(0.98, 0.98), p(0.93, 0.995),
+        p(0.98, 1.0), p(0.0, 1.0)
+    ], 32)
+}
+
+priv fn push_quad_ccw(
+    mut pos: Vec<bloodshot.V3>,
+    mut nrm: Vec<bloodshot.V3>,
+    mut uvs: Vec<bloodshot.UV3D>,
+    mut idx: Vec<u32>,
+    c: bloodshot.V3,
+    u: bloodshot.V3,
+    w: bloodshot.V3,
+    n: bloodshot.V3
+) {
+    let base = pos.len().to_u32()
+    pos.push(c.sub(u).sub(w)); nrm.push(n); uvs.push(bloodshot.UV3D { u: 0.0, v: 0.0 })
+    pos.push(c.add(u).sub(w)); nrm.push(n); uvs.push(bloodshot.UV3D { u: 1.0, v: 0.0 })
+    pos.push(c.add(u).add(w)); nrm.push(n); uvs.push(bloodshot.UV3D { u: 1.0, v: 1.0 })
+    pos.push(c.sub(u).add(w)); nrm.push(n); uvs.push(bloodshot.UV3D { u: 0.0, v: 1.0 })
+    idx.push(base); idx.push(base + 1u32); idx.push(base + 2u32)
+    idx.push(base); idx.push(base + 2u32); idx.push(base + 3u32)
+}
+
+priv fn append_obb(
+    mut pos: Vec<bloodshot.V3>,
+    mut nrm: Vec<bloodshot.V3>,
+    mut uvs: Vec<bloodshot.UV3D>,
+    mut idx: Vec<u32>,
+    center: bloodshot.V3,
+    ax_x: bloodshot.V3,
+    ax_y: bloodshot.V3,
+    ax_z: bloodshot.V3,
+    hx: f32,
+    hy: f32,
+    hz: f32
+) {
+    let ex = ax_x.mul(hx)
+    let ey = ax_y.mul(hy)
+    let ez = ax_z.mul(hz)
+    push_quad_ccw(mut pos, mut nrm, mut uvs, mut idx, center.add(ex), ey, ez, ax_x)
+    push_quad_ccw(mut pos, mut nrm, mut uvs, mut idx, center.sub(ex), ez, ey, ax_x.mul(-1.0))
+    push_quad_ccw(mut pos, mut nrm, mut uvs, mut idx, center.add(ey), ez, ex, ax_y)
+    push_quad_ccw(mut pos, mut nrm, mut uvs, mut idx, center.sub(ey), ex, ez, ax_y.mul(-1.0))
+    push_quad_ccw(mut pos, mut nrm, mut uvs, mut idx, center.add(ez), ex, ey, ax_z)
+    push_quad_ccw(mut pos, mut nrm, mut uvs, mut idx, center.sub(ez), ey, ex, ax_z.mul(-1.0))
+}
+
+/// Extended opt-in: Combined black tail clicker cap + dark pocket clip in pen-local meters (origin at tip).
+priv fn mesh_extended_cap_and_clip(pr: f32, cap_s0: f32, cap_len: f32, clip_angle_deg: f32) -> bloodshot.Mesh3D {
+    let base_cap = bloodshot.Mesh3D.lathe([
+        p(0.0, 0.0), p(0.95, 0.0), p(0.98, 0.12), p(0.96, 0.72),
+        p(0.84, 0.90), p(0.62, 0.98), p(0.0, 1.0)
+    ], 28)
+    let pos: Vec<bloodshot.V3> = []
+    let nrm: Vec<bloodshot.V3> = []
+    let uvs: Vec<bloodshot.UV3D> = []
+    let idx: Vec<u32> = []
+    for i in 0..base_cap.positions.len() {
+        let pt = base_cap.positions[i]
+        let nm = base_cap.normals[i]
+        pos.push(v(pt.x * pr, cap_s0 + pt.y * cap_len, pt.z * pr))
+        nrm.push(unit_safe(v(nm.x / pr, nm.y / cap_len, nm.z / pr)))
+        uvs.push(base_cap.uvs[i])
+    }
+    for i in 0..base_cap.indices.len() {
+        idx.push(base_cap.indices[i])
+    }
+
+    // Build protruding dark pocket clip along radial direction (cos(a), 0, sin(a))
+    let rad_a = clip_angle_deg * 0.0174532925f32
+    let ca = std.f32.cos(rad_a)
+    let sa = std.f32.sin(rad_a)
+    let r_dir = v(ca, 0.0, sa)
+    let y_dir = v(0.0, 1.0, 0.0)
+    let t_dir = v(-sa, 0.0, ca)
+
+    let clip_top = cap_s0 - 0.002f32
+    let clip_bot = cap_s0 - 0.046f32
+    let clip_mid = 0.5f32 * (clip_top + clip_bot)
+    let clip_half_len = 0.5f32 * (clip_top - clip_bot)
+
+    // Upper mounting standoff connecting barrel to clip spine
+    let st_center = r_dir.mul(pr * 1.18).add(y_dir.mul(clip_top - 0.0025))
+    append_obb(mut pos, mut nrm, mut uvs, mut idx, st_center, r_dir, y_dir, t_dir, pr * 0.42, 0.0032, 0.0019)
+
+    // Main slim black clip bar running parallel to upper white barrel
+    let bar_center = r_dir.mul(pr * 1.46).add(y_dir.mul(clip_mid))
+    append_obb(mut pos, mut nrm, mut uvs, mut idx, bar_center, r_dir, y_dir, t_dir, 0.0010, clip_half_len, 0.0018)
+
+    // Lower return nub near clip bottom resting just off the white barrel
+    let nub_center = r_dir.mul(pr * 1.24).add(y_dir.mul(clip_bot + 0.0030))
+    append_obb(mut pos, mut nrm, mut uvs, mut idx, nub_center, r_dir, y_dir, t_dir, 0.0015, 0.0030, 0.0016)
+
+    bloodshot.Mesh3D { positions: move pos, normals: move nrm, uvs: move uvs, indices: move idx }
+}
+
+/// Extended opt-in: Procedural natural oak/ash wood grain tabletop texture.
+/// Note: slab_segs top face maps uf along Z (left-right in Extended oblique cam) and vf along X (up-down).
+priv fn build_wood_map(
+    mut g: bloodshot.Geometry3D,
+    desk_srgb: bloodshot.V3
+) -> bloodshot.Map3D fails { bloodshot.Error } {
+    let w = 1024u32
+    let h = 1024u32
+    let n = (w * h).to_u64()
+    let r = Vec.with_capacity<f32>(n)
+    let gr = Vec.with_capacity<f32>(n)
+    let b = Vec.with_capacity<f32>(n)
+    let a = Vec.with_capacity<f32>(n)
+
+    let base_lin = srgb_v3(desk_srgb.x, desk_srgb.y, desk_srgb.z)
+    for iy in 0..h {
+        let vf = (iy.to_f32() + 0.5) / h.to_f32()
+        for ix in 0..w {
+            let uf = (ix.to_f32() + 0.5) / w.to_f32()
+            // Prominent oak wood grain lines running mostly along vf (vertical in 9:16 oblique view)
+            // with natural cathedral ring arches and fine fiber streaks along X.
+            let cathedral = 0.032 * std.f32.sin(vf * 12.566 + uf * 18.85)
+                          + 0.014 * std.f32.sin(vf * 25.133 - uf * 37.70)
+                          + 0.006 * std.f32.cos(vf * 56.55 + uf * 25.13)
+            let across = (uf + 0.14 * vf + cathedral) * 145.0
+            let ring0 = 0.5 + 0.5 * std.f32.sin(across + 1.6 * std.f32.sin(across * 0.28 + vf * 9.0))
+            let ring1 = 0.5 + 0.5 * std.f32.sin(across * 2.15 + 0.9 * std.f32.cos(vf * 19.0 - uf * 31.0))
+            let vein = ring0 * ring0 * 0.72 + ring1 * 0.28
+            let fine = 0.5 + 0.5 * std.f32.sin((uf * 620.0 + vf * 36.0) + 1.4 * std.f32.sin(vf * 28.0))
+            let shade = 0.52 + 0.56 * vein + 0.09 * fine
+            r.push(base_lin.x * shade)
+            gr.push(base_lin.y * shade)
+            b.push(base_lin.z * shade)
+            a.push(1.0)
+        }
+    }
+    let tex = bloodshot.Color2D { w, h, r, g: gr, b, a }
+    tex.upload_srgb(mut g)?
 }
 
 /// Build procedural paper texture (ruled / grid / blank) matching `document.py`.
@@ -877,6 +1061,8 @@ pub struct StudioRig {
     left_handed: bool
     hand_v2: bool
     use_hdri: bool
+    extended_style: bool
+    clip_angle_deg: f32
     pen_type: u32
     paper_style: u32
     spp: u32
@@ -922,6 +1108,7 @@ pub struct StudioRig {
     m_occ_cyl: bloodshot.MeshId
     m_card: bloodshot.MeshId
     paper_map: bloodshot.Map3D
+    desk_map: bloodshot.Map3D
 
     // Skinned v2 per-frame meshes & regional PBR maps
     v2_f_start: u64
@@ -1023,7 +1210,7 @@ impl bloodshot.Painter for StudioRig {
                 bloodshot.Environment3D {
                     image: r.hdri_map,
                     linear_filter: false,
-                    strength: 0.36,
+                    strength: if r.extended_style { 0.16 } else { 0.36 },
                     rotation: 0.65,
                     probability: 0.25,
                 }
@@ -1065,50 +1252,90 @@ impl bloodshot.Painter for StudioRig {
             let pl = r.pen_length
 
             // ── Materials ───────────────────────────────────────────────────
-            let mat_desk = bloodshot.Material3D {
-                albedo: r.desk_lin,
-                roughness: 0.58,
-                base_ior: 1.48,
-                clearcoat: 0.15,
-                coat_roughness: 0.34,
-                grain: .Bark,
-                texture_strength: 0.22,
-                texture_scale: 9.0,
+            let mat_desk = if r.extended_style {
+                bloodshot.Material3D {
+                    albedo: v(1.0, 1.0, 1.0),
+                    albedo_map: r.desk_map,
+                    roughness: 0.56,
+                    base_ior: 1.48,
+                    clearcoat: 0.12,
+                    coat_roughness: 0.36,
+                    grain: .Bark,
+                    texture_strength: 0.12,
+                    texture_scale: 14.0,
+                }
+            } else {
+                bloodshot.Material3D {
+                    albedo: r.desk_lin,
+                    roughness: 0.58,
+                    base_ior: 1.48,
+                    clearcoat: 0.15,
+                    coat_roughness: 0.34,
+                    grain: .Bark,
+                    texture_strength: 0.22,
+                    texture_scale: 9.0,
+                }
             }
             let mat_paper = bloodshot.Material3D {
                 albedo: v(1.0, 1.0, 1.0),
                 albedo_map: r.paper_map,
-                roughness: 0.86,
+                roughness: if r.extended_style { 0.88 } else { 0.86 },
                 base_ior: 1.42,
                 grain: .Paper,
-                texture_strength: 0.16,
-                texture_scale: 42.0,
+                texture_strength: if r.extended_style { 0.07 } else { 0.16 },
+                texture_scale: if r.extended_style { 56.0 } else { 42.0 },
             }
-            let mat_tip = if r.pen_type == 2u32 {
+            let mat_tip = if r.extended_style {
+                bloodshot.Material3D { albedo: srgb_v3(0.56, 0.58, 0.61), roughness: 0.24, metallic: 0.90 }
+            } else if r.pen_type == 2u32 {
                 bloodshot.Material3D { albedo: srgb_v3(0.22, 0.22, 0.24), roughness: 0.44, metallic: 0.18 }
             } else if r.pen_type == 1u32 {
                 bloodshot.Material3D { albedo: srgb_v3(0.86, 0.72, 0.36), roughness: 0.20, metallic: 0.95 }
             } else {
                 bloodshot.Material3D { albedo: srgb_v3(0.82, 0.84, 0.87), roughness: 0.22, metallic: 0.92 }
             }
-            let mat_cone = if r.pen_type == 2u32 {
+            let mat_cone = if r.extended_style {
+                bloodshot.Material3D {
+                    albedo: srgb_v3(0.042, 0.042, 0.046),
+                    roughness: 0.34,
+                    base_ior: 1.50,
+                    clearcoat: 0.22,
+                    coat_roughness: 0.24,
+                }
+            } else if r.pen_type == 2u32 {
                 bloodshot.Material3D { albedo: srgb_v3(0.76, 0.58, 0.39), roughness: 0.72 }
             } else {
                 bloodshot.Material3D { albedo: srgb_v3(0.78, 0.80, 0.84), roughness: 0.24, metallic: 0.88 }
             }
-            let mat_grip = if r.pen_type == 2u32 {
+            let mat_grip = if r.extended_style {
+                bloodshot.Material3D {
+                    albedo: r.barrel_lin,
+                    roughness: 0.22,
+                    base_ior: 1.50,
+                    clearcoat: 0.52,
+                    coat_roughness: 0.11,
+                }
+            } else if r.pen_type == 2u32 {
                 bloodshot.Material3D { albedo: r.barrel_lin, roughness: 0.48, clearcoat: 0.12, coat_roughness: 0.28 }
             } else {
                 bloodshot.Material3D { albedo: srgb_v3(0.10, 0.11, 0.13), roughness: 0.74, base_ior: 1.46 }
             }
             let mat_barrel = bloodshot.Material3D {
                 albedo: r.barrel_lin,
-                roughness: 0.26,
+                roughness: if r.extended_style { 0.22 } else { 0.26 },
                 base_ior: 1.50,
-                clearcoat: 0.45,
-                coat_roughness: 0.14,
+                clearcoat: if r.extended_style { 0.52 } else { 0.45 },
+                coat_roughness: if r.extended_style { 0.11 } else { 0.14 },
             }
-            let mat_cap = if r.pen_type == 2u32 {
+            let mat_cap = if r.extended_style {
+                bloodshot.Material3D {
+                    albedo: srgb_v3(0.038, 0.038, 0.042),
+                    roughness: 0.28,
+                    base_ior: 1.50,
+                    clearcoat: 0.30,
+                    coat_roughness: 0.18,
+                }
+            } else if r.pen_type == 2u32 {
                 bloodshot.Material3D { albedo: srgb_v3(0.82, 0.48, 0.46), roughness: 0.78 }
             } else {
                 bloodshot.Material3D { albedo: srgb_v3(0.84, 0.85, 0.88), roughness: 0.18, metallic: 0.94 }
@@ -1193,41 +1420,83 @@ impl bloodshot.Painter for StudioRig {
             let (tip0, ax0, rt0, pn0, pr0) = pose_at_f(r, f_open)
             let (tip1, ax1, rt1, pn1, pr1) = pose_at_f(r, f_close)
 
-            // ── Draw 2: Pen Tip (apex strictly at pen_tip, +Y along pen_axis)
-            let tip_len = 0.0085f32
-            let xf_tip0 = basis_y_scaled(tip0, ax0, rt0, pr * 0.46, tip_len, pr * 0.46)
-            let xf_tip1 = basis_y_scaled(tip1, ax1, rt1, pr * 0.46, tip_len, pr * 0.46)
-            emit_obj(mut stage.scene3d, r.aov_mode, r.m_pen_tip, xf_tip0, xf_tip1, mat_tip)
+            if r.extended_style {
+                // ── Extended opt-in pen: extended metallic nib + long black conical nose + white barrel + black cap & clip ─
+                let nib_len = 0.0068f32
+                let cone_s0 = 0.0060f32
+                let cone_len_s = 0.0175f32
+                let lower_s0 = 0.0230f32
+                let lower_len_s = 0.0350f32
+                let upper_s0 = 0.0575f32
+                let upper_len_s = if pl > 0.09 { pl - (upper_s0 + 0.014f32) } else { 0.070f32 }
 
-            // ── Draws 3..6: Pen Barrel assembly ─────────────────────────────
-            let cone_len = 0.014f32
-            let grip_len = 0.036f32
-            let body_len = if pl > 0.09 { pl - (tip_len + cone_len + grip_len + 0.014) } else { 0.070 }
-            let cap_len = 0.014f32
+                // Draw 2: Extended metal nib (apex strictly at pen_tip, +Y along pen_axis)
+                emit_obj(mut stage.scene3d, r.aov_mode, r.m_pen_tip,
+                    basis_y_scaled(tip0, ax0, rt0, pr * 0.31, nib_len, pr * 0.31),
+                    basis_y_scaled(tip1, ax1, rt1, pr * 0.31, nib_len, pr * 0.31), mat_tip)
 
-            let p_cone0 = tip0.add(ax0.mul(tip_len - 0.0005))
-            let p_cone1 = tip1.add(ax1.mul(tip_len - 0.0005))
-            emit_obj(mut stage.scene3d, r.aov_mode, r.m_pen_cone,
-                basis_y_scaled(p_cone0, ax0, rt0, pr, cone_len, pr),
-                basis_y_scaled(p_cone1, ax1, rt1, pr, cone_len, pr), mat_cone)
+                // Draw 3: Long matte-satin black conical nose
+                let p_cone0 = tip0.add(ax0.mul(cone_s0))
+                let p_cone1 = tip1.add(ax1.mul(cone_s0))
+                emit_obj(mut stage.scene3d, r.aov_mode, r.m_pen_cone,
+                    basis_y_scaled(p_cone0, ax0, rt0, pr, cone_len_s, pr),
+                    basis_y_scaled(p_cone1, ax1, rt1, pr, cone_len_s, pr), mat_cone)
 
-            let p_grip0 = tip0.add(ax0.mul(tip_len + cone_len - 0.001))
-            let p_grip1 = tip1.add(ax1.mul(tip_len + cone_len - 0.001))
-            emit_obj(mut stage.scene3d, r.aov_mode, r.m_pen_grip,
-                basis_y_scaled(p_grip0, ax0, rt0, pr * 1.02, grip_len, pr * 1.02),
-                basis_y_scaled(p_grip1, ax1, rt1, pr * 1.02, grip_len, pr * 1.02), mat_grip)
+                // Draw 4: Lower smooth white barrel (grip zone, matching pen_envelope_radius!)
+                let p_grip0 = tip0.add(ax0.mul(lower_s0))
+                let p_grip1 = tip1.add(ax1.mul(lower_s0))
+                emit_obj(mut stage.scene3d, r.aov_mode, r.m_pen_grip,
+                    basis_y_scaled(p_grip0, ax0, rt0, pr * 1.02, lower_len_s, pr * 1.02),
+                    basis_y_scaled(p_grip1, ax1, rt1, pr * 1.02, lower_len_s, pr * 1.02), mat_grip)
 
-            let p_body0 = tip0.add(ax0.mul(tip_len + cone_len + grip_len - 0.0015))
-            let p_body1 = tip1.add(ax1.mul(tip_len + cone_len + grip_len - 0.0015))
-            emit_obj(mut stage.scene3d, r.aov_mode, r.m_pen_barrel,
-                basis_y_scaled(p_body0, ax0, rt0, pr, body_len, pr),
-                basis_y_scaled(p_body1, ax1, rt1, pr, body_len, pr), mat_barrel)
+                // Draw 5: Upper smooth white barrel
+                let p_body0 = tip0.add(ax0.mul(upper_s0))
+                let p_body1 = tip1.add(ax1.mul(upper_s0))
+                emit_obj(mut stage.scene3d, r.aov_mode, r.m_pen_barrel,
+                    basis_y_scaled(p_body0, ax0, rt0, pr, upper_len_s, pr),
+                    basis_y_scaled(p_body1, ax1, rt1, pr, upper_len_s, pr), mat_barrel)
 
-            let p_cap0 = tip0.add(ax0.mul(tip_len + cone_len + grip_len + body_len - 0.002))
-            let p_cap1 = tip1.add(ax1.mul(tip_len + cone_len + grip_len + body_len - 0.002))
-            emit_obj(mut stage.scene3d, r.aov_mode, r.m_pen_cap,
-                basis_y_scaled(p_cap0, ax0, rt0, pr * 0.96, cap_len, pr * 0.96),
-                basis_y_scaled(p_cap1, ax1, rt1, pr * 0.96, cap_len, pr * 0.96), mat_cap)
+                // Draw 6: Black tail clicker cap + dark pocket clip (in pen-local meters from tip)
+                emit_obj(mut stage.scene3d, r.aov_mode, r.m_pen_cap,
+                    basis_y_scaled(tip0, ax0, rt0, 1.0, 1.0, 1.0),
+                    basis_y_scaled(tip1, ax1, rt1, 1.0, 1.0, 1.0), mat_cap)
+            } else {
+                // ── Draw 2: Pen Tip (apex strictly at pen_tip, +Y along pen_axis)
+                let tip_len = 0.0085f32
+                let xf_tip0 = basis_y_scaled(tip0, ax0, rt0, pr * 0.46, tip_len, pr * 0.46)
+                let xf_tip1 = basis_y_scaled(tip1, ax1, rt1, pr * 0.46, tip_len, pr * 0.46)
+                emit_obj(mut stage.scene3d, r.aov_mode, r.m_pen_tip, xf_tip0, xf_tip1, mat_tip)
+
+                // ── Draws 3..6: Pen Barrel assembly ─────────────────────────────
+                let cone_len = 0.014f32
+                let grip_len = 0.036f32
+                let body_len = if pl > 0.09 { pl - (tip_len + cone_len + grip_len + 0.014) } else { 0.070 }
+                let cap_len = 0.014f32
+
+                let p_cone0 = tip0.add(ax0.mul(tip_len - 0.0005))
+                let p_cone1 = tip1.add(ax1.mul(tip_len - 0.0005))
+                emit_obj(mut stage.scene3d, r.aov_mode, r.m_pen_cone,
+                    basis_y_scaled(p_cone0, ax0, rt0, pr, cone_len, pr),
+                    basis_y_scaled(p_cone1, ax1, rt1, pr, cone_len, pr), mat_cone)
+
+                let p_grip0 = tip0.add(ax0.mul(tip_len + cone_len - 0.001))
+                let p_grip1 = tip1.add(ax1.mul(tip_len + cone_len - 0.001))
+                emit_obj(mut stage.scene3d, r.aov_mode, r.m_pen_grip,
+                    basis_y_scaled(p_grip0, ax0, rt0, pr * 1.02, grip_len, pr * 1.02),
+                    basis_y_scaled(p_grip1, ax1, rt1, pr * 1.02, grip_len, pr * 1.02), mat_grip)
+
+                let p_body0 = tip0.add(ax0.mul(tip_len + cone_len + grip_len - 0.0015))
+                let p_body1 = tip1.add(ax1.mul(tip_len + cone_len + grip_len - 0.0015))
+                emit_obj(mut stage.scene3d, r.aov_mode, r.m_pen_barrel,
+                    basis_y_scaled(p_body0, ax0, rt0, pr, body_len, pr),
+                    basis_y_scaled(p_body1, ax1, rt1, pr, body_len, pr), mat_barrel)
+
+                let p_cap0 = tip0.add(ax0.mul(tip_len + cone_len + grip_len + body_len - 0.002))
+                let p_cap1 = tip1.add(ax1.mul(tip_len + cone_len + grip_len + body_len - 0.002))
+                emit_obj(mut stage.scene3d, r.aov_mode, r.m_pen_cap,
+                    basis_y_scaled(p_cap0, ax0, rt0, pr * 0.96, cap_len, pr * 0.96),
+                    basis_y_scaled(p_cap1, ax1, rt1, pr * 0.96, cap_len, pr * 0.96), mat_cap)
+            }
 
             let wr0 = sample_lm(r.frame_data, r.num_frames, f_open, 0u64)
             let wr1 = sample_lm(r.frame_data, r.num_frames, f_close, 0u64)
@@ -1438,22 +1707,28 @@ impl bloodshot.Painter for StudioRig {
                     let uz = dz / seg_len
                     let mid_x = 0.5 * (x0 + x1)
                     let mid_z = 0.5 * (z0 + z1)
-                    let total_len = seg_len + w_m * 0.85
+                    let total_len = seg_len + w_m * (if r.extended_style { 0.95 } else { 0.85 })
 
                     let age = if t_now > t_e { t_now - t_e } else { 0.0f32 }
                     let dry = 1.0 - std.f32.exp(-age / 2.2)
-                    let ink_rough = if r.pen_type == 2u32 { 0.78 } else { 0.16 + 0.44 * dry }
+                    let ink_rough = if r.pen_type == 2u32 {
+                        0.78
+                    } else if r.extended_style {
+                        0.68
+                    } else {
+                        0.16 + 0.44 * dry
+                    }
                     let mat_ink = bloodshot.Material3D {
                         albedo: r.ink_lin,
                         roughness: ink_rough,
                         base_ior: 1.48,
-                        clearcoat: if r.pen_type == 2u32 { 0.0 } else { 0.28 * (1.0 - dry) },
-                        coat_roughness: 0.12,
+                        clearcoat: if r.pen_type == 2u32 || r.extended_style { 0.0 } else { 0.28 * (1.0 - dry) },
+                        coat_roughness: 0.14,
                     }
                     let xf_ink = bloodshot.Transform3D {
-                        origin: v(mid_x, 0.00004, mid_z),
+                        origin: v(mid_x, if r.extended_style { 0.00005 } else { 0.00004 }, mid_z),
                         x: v(ux * total_len, 0.0, uz * total_len),
-                        y: v(0.0, 0.00006, 0.0),
+                        y: v(0.0, if r.extended_style { 0.00008 } else { 0.00006 }, 0.0),
                         z: v(-uz * w_m, 0.0, ux * w_m),
                     }
                     stage.scene3d.instance(r.m_ink_seg, xf_ink, mat_ink)
@@ -1463,7 +1738,12 @@ impl bloodshot.Painter for StudioRig {
             // ── Studio Area Lighting (emitted AFTER geometry so draw indices stay fixed) ─
             let up = v(0.0, 1.0, 0.0)
             let aim = v(0.0, 0.0, 0.0)
-            if r.use_hdri {
+            if r.extended_style {
+                // Directional top-left key softbox casting soft shadow under hand/pen toward bottom-right
+                stage.scene3d.area_light(r.m_card, v(0.32, 0.56, -0.34), aim, up, 0.32, 0.32, v(11.8, 11.8, 11.8))
+                stage.scene3d.area_light(r.m_card, v(-0.26, 0.70, 0.34), aim, up, 0.58, 0.58, v(2.8, 2.8, 2.8))
+                stage.scene3d.area_light(r.m_card, v(0.0, 0.96, 0.12), aim, up, 0.65, 0.65, v(1.4, 1.4, 1.4))
+            } else if r.use_hdri {
                 // Balanced studio softboxes paired with CC0 HDRI dome (matched luminance & crisp readable shadows!)
                 stage.scene3d.area_light(r.m_card, v(-0.34, 0.64, -0.26), aim, up, 0.32, 0.32, v(12.8, 11.9, 10.3))
                 stage.scene3d.area_light(r.m_card, v(0.54, 0.56, 0.30), aim, up, 0.52, 0.44, v(3.0, 3.6, 4.3))
@@ -1476,11 +1756,11 @@ impl bloodshot.Painter for StudioRig {
 
             if !r.aov_mode {
                 stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
-                    log_contrast: 1.03,
+                    log_contrast: if r.extended_style { 1.06 } else { 1.03 },
                     bloom_threshold: 1.60,
-                    bloom_intensity: 0.025,
+                    bloom_intensity: if r.extended_style { 0.015 } else { 0.025 },
                     bloom_radius_px: 14.0,
-                    vignette: 0.08,
+                    vignette: if r.extended_style { 0.04 } else { 0.08 },
                 })
             }
         }
@@ -1497,7 +1777,9 @@ priv fn load_scene_from_timeline(
     denoise_passes: u32,
     sample_seed: u64,
     req_f_start: Option<u64>,
-    req_f_end: Option<u64>
+    req_f_end: Option<u64>,
+    extended_style: bool,
+    clip_angle_deg: f32
 ) -> bloodshot.Scene<StudioRig> needs { std.sys.Fs, bloodshot.Host } fails { bloodshot.Error } {
     let raw = std.sys.Fs.read(timeline_path) catch {
         e => fail bloodshot.Error { kind: .Io, detail: "failed to read timeline '${timeline_path}': ${e}" }
@@ -1569,6 +1851,11 @@ priv fn load_scene_from_timeline(
 
     let g = bloodshot.Geometry3D {}
     let paper_map = build_paper_map(mut g, paper_style, paper_w, paper_d, line_spacing_m, paper_srgb)?
+    let desk_map = if extended_style && !aov_mode {
+        build_wood_map(mut g, desk_srgb)?
+    } else {
+        bloodshot.Map3D {}
+    }
 
     let skin_alb_map = bloodshot.Map3D {}
     let skin_rgh_map = bloodshot.Map3D {}
@@ -1658,6 +1945,7 @@ priv fn load_scene_from_timeline(
         }
     }
 
+    let cap_s0_sd = if pen_length > 0.09 { pen_length - 0.015f32 } else { 0.127f32 }
     let rig = StudioRig {
         num_frames,
         fps: safe_fps,
@@ -1670,6 +1958,8 @@ priv fn load_scene_from_timeline(
         left_handed,
         hand_v2,
         use_hdri,
+        extended_style,
+        clip_angle_deg,
         pen_type,
         paper_style,
         spp,
@@ -1694,11 +1984,11 @@ priv fn load_scene_from_timeline(
         ink_data,
         m_desk: g.add(bloodshot.Mesh3D.slab_segs(v(1.20, 0.030, 0.85), 0.004, 2u64)),
         m_paper: g.add(bloodshot.Mesh3D.slab_segs(v(paper_w, 0.0004, paper_d), 0.00005, 1u64)),
-        m_pen_tip: g.add(mesh_pen_tip(pen_type)),
-        m_pen_cone: g.add(mesh_pen_cone()),
-        m_pen_grip: g.add(mesh_pen_grip()),
+        m_pen_tip: g.add(if extended_style { mesh_extended_nib() } else { mesh_pen_tip(pen_type) }),
+        m_pen_cone: g.add(if extended_style { mesh_extended_cone() } else { mesh_pen_cone() }),
+        m_pen_grip: g.add(if extended_style { mesh_extended_lower_barrel() } else { mesh_pen_grip() }),
         m_pen_barrel: g.add(mesh_pen_barrel(pen_type)),
-        m_pen_cap: g.add(mesh_pen_cap()),
+        m_pen_cap: g.add(if extended_style { mesh_extended_cap_and_clip(pen_radius, cap_s0_sd, 0.015f32, clip_angle_deg) } else { mesh_pen_cap() }),
         m_phalanx: g.add(mesh_phalanx()),
         m_sphere: g.add(bloodshot.Mesh3D.icosphere(1.0, 2u32)),
         m_forearm: g.add(mesh_forearm()),
@@ -1710,6 +2000,7 @@ priv fn load_scene_from_timeline(
         m_occ_cyl: g.add(bloodshot.Mesh3D.cylinder(0.5, 1.0, 32u64, true)),
         m_card: g.add(bloodshot.Mesh3D.panel()),
         paper_map,
+        desk_map,
         v2_f_start,
         v2_f_end,
         v2_forearm,
@@ -1792,9 +2083,11 @@ pub fn run() -> u8 needs {
     let seed = parse_u64_default(env_str("HW_SEED"), 42u64)
     let f_start = parse_u64_opt(env_str("HW_FRAME_START"))
     let f_end = parse_u64_opt(env_str("HW_FRAME_END"))
+    let extended_style = parse_u64_default(env_str("HW_EXTENDED_STYLE"), 0u64) != 0u64
+    let clip_angle_deg = parse_f32_deg_default(env_str("HW_CLIP_ANGLE_DEG"), -115.0f32)
 
     let scene = try {
-        load_scene_from_timeline(timeline_path, assets_dir, cam_idx, aov_mode, spp, bounces, denoise, seed, f_start, f_end)?
+        load_scene_from_timeline(timeline_path, assets_dir, cam_idx, aov_mode, spp, bounces, denoise, seed, f_start, f_end, extended_style, clip_angle_deg)?
     } catch {
         e => {
             std.sys.Stdio.eprintln("handwriting_studio error [${e.kind}]: ${e.detail}")
