@@ -373,7 +373,8 @@ priv fn build_paper_map(
     paper_w: f32,
     paper_d: f32,
     line_spacing_m: f32,
-    paper_srgb: bloodshot.V3
+    paper_srgb: bloodshot.V3,
+    desk_style: u64
 ) -> bloodshot.Map3D fails { bloodshot.Error } {
     let w = 512u32
     let h = 512u32
@@ -384,10 +385,19 @@ priv fn build_paper_map(
     let a = Vec.with_capacity<f32>(n)
 
     let base_lin = srgb_v3(paper_srgb.x, paper_srgb.y, paper_srgb.z)
-    let rule_lin = srgb_v3(0.73, 0.81, 0.88)
+    let rule_lin = if desk_style == 1u64 {
+        srgb_v3(0.71, 0.65, 0.56)
+    } else {
+        srgb_v3(0.73, 0.81, 0.88)
+    }
     let margin_lin = srgb_v3(0.88, 0.71, 0.71)
+    let cover_red_lin = srgb_v3(0.56, 0.13, 0.15)
 
-    let z_first = -0.5 * paper_d + 0.032
+    let z_first = if desk_style == 1u64 {
+        -0.5 * paper_d + 0.014
+    } else {
+        -0.5 * paper_d + 0.032
+    }
     let x_margin = -0.5 * paper_w + 0.021
     let step_z = if line_spacing_m > 0.004 { line_spacing_m } else { 0.014 }
 
@@ -404,12 +414,16 @@ priv fn build_paper_map(
                     let rel = (z_m - z_first) / step_z
                     let nearest = std.f32.floor(rel + 0.5)
                     let dist_m = std.f32.abs(rel - nearest) * step_z
-                    if dist_m < 0.00024 {
+                    let rule_half_w = if desk_style == 1u64 { 0.00032f32 } else { 0.00024f32 }
+                    if dist_m < rule_half_w {
                         col = rule_lin
                     }
                 }
-                if std.f32.abs(x_m - x_margin) < 0.00028 {
+                if desk_style != 1u64 && std.f32.abs(x_m - x_margin) < 0.00028 {
                     col = margin_lin
+                }
+                if desk_style == 1u64 && x_m >= 0.5 * paper_w - 0.0038 {
+                    col = cover_red_lin
                 }
             } else if paper_style == 2u32 {
                 let rx = (x_m + 0.5 * paper_w) / 0.005
@@ -1062,6 +1076,7 @@ pub struct StudioRig {
     hand_v2: bool
     use_hdri: bool
     extended_style: bool
+    desk_style: u64
     clip_angle_deg: f32
     pen_type: u32
     paper_style: u32
@@ -1210,8 +1225,8 @@ impl bloodshot.Painter for StudioRig {
                 bloodshot.Environment3D {
                     image: r.hdri_map,
                     linear_filter: false,
-                    strength: if r.extended_style { 0.16 } else { 0.36 },
-                    rotation: 0.65,
+                    strength: if r.extended_style { 0.16 } else if r.desk_style == 1u64 { 0.24 } else if r.desk_style == 2u64 { 0.04 } else { 0.36 },
+                    rotation: if r.desk_style == 2u64 { 1.45 } else { 0.65 },
                     probability: 0.25,
                 }
             } else {
@@ -1252,17 +1267,27 @@ impl bloodshot.Painter for StudioRig {
             let pl = r.pen_length
 
             // ── Materials ───────────────────────────────────────────────────
-            let mat_desk = if r.extended_style {
+            let mat_desk = if r.extended_style || r.desk_style == 1u64 {
                 bloodshot.Material3D {
                     albedo: v(1.0, 1.0, 1.0),
                     albedo_map: r.desk_map,
-                    roughness: 0.56,
+                    roughness: if r.desk_style == 1u64 { 0.50 } else { 0.56 },
                     base_ior: 1.48,
-                    clearcoat: 0.12,
-                    coat_roughness: 0.36,
+                    clearcoat: if r.desk_style == 1u64 { 0.16 } else { 0.12 },
+                    coat_roughness: 0.34,
                     grain: .Bark,
                     texture_strength: 0.12,
                     texture_scale: 14.0,
+                }
+            } else if r.desk_style == 2u64 {
+                bloodshot.Material3D {
+                    albedo: r.desk_lin,
+                    roughness: 0.92,
+                    base_ior: 1.38,
+                    clearcoat: 0.0,
+                    grain: .WeavePlain,
+                    texture_strength: 0.14,
+                    texture_scale: 34.0,
                 }
             } else {
                 bloodshot.Material3D {
@@ -1279,14 +1304,18 @@ impl bloodshot.Painter for StudioRig {
             let mat_paper = bloodshot.Material3D {
                 albedo: v(1.0, 1.0, 1.0),
                 albedo_map: r.paper_map,
-                roughness: if r.extended_style { 0.88 } else { 0.86 },
+                roughness: if r.extended_style || r.desk_style > 0u64 { 0.88 } else { 0.86 },
                 base_ior: 1.42,
                 grain: .Paper,
-                texture_strength: if r.extended_style { 0.07 } else { 0.16 },
-                texture_scale: if r.extended_style { 56.0 } else { 42.0 },
+                texture_strength: if r.extended_style || r.desk_style > 0u64 { 0.08 } else { 0.16 },
+                texture_scale: if r.extended_style || r.desk_style > 0u64 { 56.0 } else { 42.0 },
             }
             let mat_tip = if r.extended_style {
                 bloodshot.Material3D { albedo: srgb_v3(0.56, 0.58, 0.61), roughness: 0.24, metallic: 0.90 }
+            } else if r.desk_style == 1u64 {
+                bloodshot.Material3D { albedo: srgb_v3(0.76, 0.78, 0.82), roughness: 0.22, metallic: 0.92 }
+            } else if r.desk_style == 2u64 {
+                bloodshot.Material3D { albedo: srgb_v3(0.84, 0.80, 0.72), roughness: 0.16, metallic: 0.95 }
             } else if r.pen_type == 2u32 {
                 bloodshot.Material3D { albedo: srgb_v3(0.22, 0.22, 0.24), roughness: 0.44, metallic: 0.18 }
             } else if r.pen_type == 1u32 {
@@ -1302,30 +1331,62 @@ impl bloodshot.Painter for StudioRig {
                     clearcoat: 0.22,
                     coat_roughness: 0.24,
                 }
+            } else if r.desk_style == 1u64 {
+                bloodshot.Material3D {
+                    albedo: srgb_v3(0.28, 0.44, 0.76),
+                    roughness: 0.24,
+                    base_ior: 1.50,
+                    clearcoat: 0.48,
+                    coat_roughness: 0.12,
+                }
+            } else if r.desk_style == 2u64 {
+                bloodshot.Material3D {
+                    albedo: srgb_v3(0.82, 0.78, 0.70),
+                    roughness: 0.18,
+                    metallic: 0.93,
+                }
             } else if r.pen_type == 2u32 {
                 bloodshot.Material3D { albedo: srgb_v3(0.76, 0.58, 0.39), roughness: 0.72 }
             } else {
                 bloodshot.Material3D { albedo: srgb_v3(0.78, 0.80, 0.84), roughness: 0.24, metallic: 0.88 }
             }
-            let mat_grip = if r.extended_style {
+            let mat_grip = if r.extended_style || r.desk_style == 1u64 {
                 bloodshot.Material3D {
                     albedo: r.barrel_lin,
                     roughness: 0.22,
                     base_ior: 1.50,
-                    clearcoat: 0.52,
-                    coat_roughness: 0.11,
+                    clearcoat: 0.54,
+                    coat_roughness: 0.10,
+                }
+            } else if r.desk_style == 2u64 {
+                bloodshot.Material3D {
+                    albedo: r.barrel_lin,
+                    roughness: 0.20,
+                    metallic: 0.90,
+                    clearcoat: 0.22,
+                    coat_roughness: 0.12,
                 }
             } else if r.pen_type == 2u32 {
                 bloodshot.Material3D { albedo: r.barrel_lin, roughness: 0.48, clearcoat: 0.12, coat_roughness: 0.28 }
             } else {
                 bloodshot.Material3D { albedo: srgb_v3(0.10, 0.11, 0.13), roughness: 0.74, base_ior: 1.46 }
             }
-            let mat_barrel = bloodshot.Material3D {
-                albedo: r.barrel_lin,
-                roughness: if r.extended_style { 0.22 } else { 0.26 },
-                base_ior: 1.50,
-                clearcoat: if r.extended_style { 0.52 } else { 0.45 },
-                coat_roughness: if r.extended_style { 0.11 } else { 0.14 },
+            let mat_barrel = if r.desk_style == 2u64 {
+                bloodshot.Material3D {
+                    albedo: r.barrel_lin,
+                    roughness: 0.18,
+                    metallic: 0.92,
+                    clearcoat: 0.24,
+                    coat_roughness: 0.10,
+                }
+            } else {
+                bloodshot.Material3D {
+                    albedo: r.barrel_lin,
+                    roughness: if r.extended_style || r.desk_style == 1u64 { 0.22 } else { 0.26 },
+                    base_ior: 1.50,
+                    clearcoat: if r.extended_style || r.desk_style == 1u64 { 0.54 } else { 0.45 },
+                    coat_roughness: if r.extended_style || r.desk_style == 1u64 { 0.10 } else { 0.14 },
+                }
             }
             let mat_cap = if r.extended_style {
                 bloodshot.Material3D {
@@ -1334,6 +1395,20 @@ impl bloodshot.Painter for StudioRig {
                     base_ior: 1.50,
                     clearcoat: 0.30,
                     coat_roughness: 0.18,
+                }
+            } else if r.desk_style == 1u64 {
+                bloodshot.Material3D {
+                    albedo: srgb_v3(0.26, 0.45, 0.80),
+                    roughness: 0.24,
+                    base_ior: 1.50,
+                    clearcoat: 0.50,
+                    coat_roughness: 0.12,
+                }
+            } else if r.desk_style == 2u64 {
+                bloodshot.Material3D {
+                    albedo: srgb_v3(0.76, 0.71, 0.61),
+                    roughness: 0.18,
+                    metallic: 0.93,
                 }
             } else if r.pen_type == 2u32 {
                 bloodshot.Material3D { albedo: srgb_v3(0.82, 0.48, 0.46), roughness: 0.78 }
@@ -1402,19 +1477,35 @@ impl bloodshot.Painter for StudioRig {
                 }
             }
 
-            let mat_sleeve = bloodshot.Material3D {
-                albedo: r.sleeve_lin,
-                roughness: 0.86,
-                grain: .WeavePlain,
-                texture_strength: 0.25,
-                texture_scale: 28.0,
+            let mat_sleeve = if r.desk_style == 2u64 {
+                bloodshot.Material3D {
+                    albedo: r.sleeve_lin,
+                    roughness: 0.80,
+                    base_ior: 1.42,
+                    grain: .WeavePlain,
+                    texture_strength: 0.28,
+                    texture_scale: 32.0,
+                    fuzz_weight: 0.34,
+                    fuzz_roughness: 0.56,
+                    fuzz_color: srgb_v3(0.24, 0.23, 0.22),
+                }
+            } else {
+                bloodshot.Material3D {
+                    albedo: r.sleeve_lin,
+                    roughness: 0.86,
+                    grain: .WeavePlain,
+                    texture_strength: 0.25,
+                    texture_scale: 28.0,
+                }
             }
 
-            // ── Draw 0: Desk (top surface at y = -0.0004 m) ─────────────────
-            stage.scene3d.instance(r.m_desk, bloodshot.Transform3D.at(v(0.0, -0.0154, 0.0)), mat_desk)
+            // ── Draw 0: Desk (top surface at y = -0.0004 m, or -0.0036 m under thick guestbook) ─
+            let desk_cy = if r.desk_style == 2u64 { -0.0186f32 } else { -0.0154f32 }
+            let paper_cy = if r.desk_style == 2u64 { -0.0018f32 } else { -0.0002f32 }
+            stage.scene3d.instance(r.m_desk, bloodshot.Transform3D.at(v(0.0, desk_cy, 0.0)), mat_desk)
 
             // ── Draw 1: Paper (top surface strictly at y = 0.0000 m) ────────
-            stage.scene3d.instance(r.m_paper, bloodshot.Transform3D.at(v(0.0, -0.0002, 0.0)), mat_paper)
+            stage.scene3d.instance(r.m_paper, bloodshot.Transform3D.at(v(0.0, paper_cy, 0.0)), mat_paper)
 
             // ── Sample open & close poses ───────────────────────────────────
             let (tip0, ax0, rt0, pn0, pr0) = pose_at_f(r, f_open)
@@ -1491,11 +1582,17 @@ impl bloodshot.Painter for StudioRig {
                     basis_y_scaled(p_body0, ax0, rt0, pr, body_len, pr),
                     basis_y_scaled(p_body1, ax1, rt1, pr, body_len, pr), mat_barrel)
 
-                let p_cap0 = tip0.add(ax0.mul(tip_len + cone_len + grip_len + body_len - 0.002))
-                let p_cap1 = tip1.add(ax1.mul(tip_len + cone_len + grip_len + body_len - 0.002))
-                emit_obj(mut stage.scene3d, r.aov_mode, r.m_pen_cap,
-                    basis_y_scaled(p_cap0, ax0, rt0, pr * 0.96, cap_len, pr * 0.96),
-                    basis_y_scaled(p_cap1, ax1, rt1, pr * 0.96, cap_len, pr * 0.96), mat_cap)
+                if r.desk_style == 2u64 {
+                    emit_obj(mut stage.scene3d, r.aov_mode, r.m_pen_cap,
+                        basis_y_scaled(tip0, ax0, rt0, 1.0, 1.0, 1.0),
+                        basis_y_scaled(tip1, ax1, rt1, 1.0, 1.0, 1.0), mat_cap)
+                } else {
+                    let p_cap0 = tip0.add(ax0.mul(tip_len + cone_len + grip_len + body_len - 0.002))
+                    let p_cap1 = tip1.add(ax1.mul(tip_len + cone_len + grip_len + body_len - 0.002))
+                    emit_obj(mut stage.scene3d, r.aov_mode, r.m_pen_cap,
+                        basis_y_scaled(p_cap0, ax0, rt0, pr * 0.96, cap_len, pr * 0.96),
+                        basis_y_scaled(p_cap1, ax1, rt1, pr * 0.96, cap_len, pr * 0.96), mat_cap)
+                }
             }
 
             let wr0 = sample_lm(r.frame_data, r.num_frames, f_open, 0u64)
@@ -1521,13 +1618,24 @@ impl bloodshot.Painter for StudioRig {
 
                 // Draw 8: Tailored woven sleeve cuff (semantic class 7 = forearm)
                 // Hem sits cleanly at 0.16 along wrist->forearm (~29 mm proximal to wrist joint),
-                // matching the forearm_skin semantic split plane so 100% of exposed wrist+hand skin is seamless!
-                let cuff0 = wr0.lerp(fa0, 0.16)
-                let cuff1 = wr1.lerp(fa1, 0.16)
+                // or for opt-in desk_style=2 formal long-sleeve: starts at 0.06 (~10 mm from wrist),
+                // fully encloses forearm_skin (0 leaks), and continues plausibly out of the upper-right frame.
                 let b_scale = r.hand_breadth / 0.083
-                emit_obj(mut stage.scene3d, r.aov_mode, r.m_sleeve_v2,
-                    segment_xf(cuff0, fa0, pr0, 0.0275 * b_scale, 0.0225 * h_scale),
-                    segment_xf(cuff1, fa1, pr1, 0.0275 * b_scale, 0.0225 * h_scale), mat_sleeve)
+                if r.desk_style == 2u64 {
+                    let cuff0 = wr0.lerp(fa0, 0.06)
+                    let cuff1 = wr1.lerp(fa1, 0.06)
+                    let fa_ext0 = wr0.add(fa0.sub(wr0).mul(1.90))
+                    let fa_ext1 = wr1.add(fa1.sub(wr1).mul(1.90))
+                    emit_obj(mut stage.scene3d, r.aov_mode, r.m_sleeve_v2,
+                        segment_xf(cuff0, fa_ext0, pr0, 0.042 * b_scale, 0.040 * h_scale),
+                        segment_xf(cuff1, fa_ext1, pr1, 0.042 * b_scale, 0.040 * h_scale), mat_sleeve)
+                } else {
+                    let cuff0 = wr0.lerp(fa0, 0.16)
+                    let cuff1 = wr1.lerp(fa1, 0.16)
+                    emit_obj(mut stage.scene3d, r.aov_mode, r.m_sleeve_v2,
+                        segment_xf(cuff0, fa0, pr0, 0.0275 * b_scale, 0.0225 * h_scale),
+                        segment_xf(cuff1, fa1, pr1, 0.0275 * b_scale, 0.0225 * h_scale), mat_sleeve)
+                }
 
                 // Draw 9: Continuous hand skin seamlessly welded at wrist (semantic class 6 = hand)
                 stage.scene3d.instance(r.v2_hand[slot], id_xf, mat_skin.clone())
@@ -1707,13 +1815,13 @@ impl bloodshot.Painter for StudioRig {
                     let uz = dz / seg_len
                     let mid_x = 0.5 * (x0 + x1)
                     let mid_z = 0.5 * (z0 + z1)
-                    let total_len = seg_len + w_m * (if r.extended_style { 0.95 } else { 0.85 })
+                    let total_len = seg_len + w_m * (if r.extended_style || r.desk_style > 0u64 { 0.95 } else { 0.85 })
 
                     let age = if t_now > t_e { t_now - t_e } else { 0.0f32 }
                     let dry = 1.0 - std.f32.exp(-age / 2.2)
                     let ink_rough = if r.pen_type == 2u32 {
                         0.78
-                    } else if r.extended_style {
+                    } else if r.extended_style || r.desk_style > 0u64 {
                         0.68
                     } else {
                         0.16 + 0.44 * dry
@@ -1722,13 +1830,13 @@ impl bloodshot.Painter for StudioRig {
                         albedo: r.ink_lin,
                         roughness: ink_rough,
                         base_ior: 1.48,
-                        clearcoat: if r.pen_type == 2u32 || r.extended_style { 0.0 } else { 0.28 * (1.0 - dry) },
+                        clearcoat: if r.pen_type == 2u32 || r.extended_style || r.desk_style > 0u64 { 0.0 } else { 0.28 * (1.0 - dry) },
                         coat_roughness: 0.14,
                     }
                     let xf_ink = bloodshot.Transform3D {
-                        origin: v(mid_x, if r.extended_style { 0.00005 } else { 0.00004 }, mid_z),
+                        origin: v(mid_x, if r.extended_style || r.desk_style > 0u64 { 0.00005 } else { 0.00004 }, mid_z),
                         x: v(ux * total_len, 0.0, uz * total_len),
-                        y: v(0.0, if r.extended_style { 0.00008 } else { 0.00006 }, 0.0),
+                        y: v(0.0, if r.extended_style || r.desk_style > 0u64 { 0.00008 } else { 0.00006 }, 0.0),
                         z: v(-uz * w_m, 0.0, ux * w_m),
                     }
                     stage.scene3d.instance(r.m_ink_seg, xf_ink, mat_ink)
@@ -1743,6 +1851,16 @@ impl bloodshot.Painter for StudioRig {
                 stage.scene3d.area_light(r.m_card, v(0.32, 0.56, -0.34), aim, up, 0.32, 0.32, v(11.8, 11.8, 11.8))
                 stage.scene3d.area_light(r.m_card, v(-0.26, 0.70, 0.34), aim, up, 0.58, 0.58, v(2.8, 2.8, 2.8))
                 stage.scene3d.area_light(r.m_card, v(0.0, 0.96, 0.12), aim, up, 0.65, 0.65, v(1.4, 1.4, 1.4))
+            } else if r.desk_style == 1u64 {
+                // Warm indoor desk lighting matching oak tabletop & cream ruled notebook
+                stage.scene3d.area_light(r.m_card, v(0.28, 0.62, -0.36), aim, up, 0.40, 0.40, v(12.2, 11.0, 9.4))
+                stage.scene3d.area_light(r.m_card, v(-0.36, 0.58, -0.24), aim, up, 0.54, 0.48, v(4.2, 4.1, 3.9))
+                stage.scene3d.area_light(r.m_card, v(0.0, 0.94, 0.18), aim, up, 0.65, 0.60, v(2.0, 1.9, 1.8))
+            } else if r.desk_style == 2u64 {
+                // Formal indoor overhead key + front-left specular rim catching slender metallic pen
+                stage.scene3d.area_light(r.m_card, v(0.18, 0.66, -0.30), aim, up, 0.36, 0.36, v(11.6, 10.7, 9.1))
+                stage.scene3d.area_light(r.m_card, v(-0.38, 0.36, -0.44), aim, up, 0.24, 0.42, v(4.8, 4.6, 4.2))
+                stage.scene3d.area_light(r.m_card, v(0.0, 0.90, 0.12), aim, up, 0.55, 0.55, v(1.6, 1.5, 1.3))
             } else if r.use_hdri {
                 // Balanced studio softboxes paired with CC0 HDRI dome (matched luminance & crisp readable shadows!)
                 stage.scene3d.area_light(r.m_card, v(-0.34, 0.64, -0.26), aim, up, 0.32, 0.32, v(12.8, 11.9, 10.3))
@@ -1779,6 +1897,7 @@ priv fn load_scene_from_timeline(
     req_f_start: Option<u64>,
     req_f_end: Option<u64>,
     extended_style: bool,
+    desk_style: u64,
     clip_angle_deg: f32
 ) -> bloodshot.Scene<StudioRig> needs { std.sys.Fs, bloodshot.Host } fails { bloodshot.Error } {
     let raw = std.sys.Fs.read(timeline_path) catch {
@@ -1850,8 +1969,8 @@ priv fn load_scene_from_timeline(
     let safe_fps = if fps >= 1u32 { fps } else { 30u32 }
 
     let g = bloodshot.Geometry3D {}
-    let paper_map = build_paper_map(mut g, paper_style, paper_w, paper_d, line_spacing_m, paper_srgb)?
-    let desk_map = if extended_style && !aov_mode {
+    let paper_map = build_paper_map(mut g, paper_style, paper_w, paper_d, line_spacing_m, paper_srgb, desk_style)?
+    let desk_map = if (extended_style || desk_style == 1u64) && !aov_mode {
         build_wood_map(mut g, desk_srgb)?
     } else {
         bloodshot.Map3D {}
@@ -1946,6 +2065,8 @@ priv fn load_scene_from_timeline(
     }
 
     let cap_s0_sd = if pen_length > 0.09 { pen_length - 0.015f32 } else { 0.127f32 }
+    let paper_thick = if desk_style == 2u64 { 0.0036f32 } else { 0.0004f32 }
+    let paper_bev = if desk_style == 2u64 { 0.00025f32 } else { 0.00005f32 }
     let rig = StudioRig {
         num_frames,
         fps: safe_fps,
@@ -1959,6 +2080,7 @@ priv fn load_scene_from_timeline(
         hand_v2,
         use_hdri,
         extended_style,
+        desk_style,
         clip_angle_deg,
         pen_type,
         paper_style,
@@ -1983,12 +2105,12 @@ priv fn load_scene_from_timeline(
         frame_data,
         ink_data,
         m_desk: g.add(bloodshot.Mesh3D.slab_segs(v(1.20, 0.030, 0.85), 0.004, 2u64)),
-        m_paper: g.add(bloodshot.Mesh3D.slab_segs(v(paper_w, 0.0004, paper_d), 0.00005, 1u64)),
+        m_paper: g.add(bloodshot.Mesh3D.slab_segs(v(paper_w, paper_thick, paper_d), paper_bev, 1u64)),
         m_pen_tip: g.add(if extended_style { mesh_extended_nib() } else { mesh_pen_tip(pen_type) }),
         m_pen_cone: g.add(if extended_style { mesh_extended_cone() } else { mesh_pen_cone() }),
         m_pen_grip: g.add(if extended_style { mesh_extended_lower_barrel() } else { mesh_pen_grip() }),
         m_pen_barrel: g.add(mesh_pen_barrel(pen_type)),
-        m_pen_cap: g.add(if extended_style { mesh_extended_cap_and_clip(pen_radius, cap_s0_sd, 0.015f32, clip_angle_deg) } else { mesh_pen_cap() }),
+        m_pen_cap: g.add(if extended_style || desk_style == 2u64 { mesh_extended_cap_and_clip(pen_radius, cap_s0_sd, 0.015f32, clip_angle_deg) } else { mesh_pen_cap() }),
         m_phalanx: g.add(mesh_phalanx()),
         m_sphere: g.add(bloodshot.Mesh3D.icosphere(1.0, 2u32)),
         m_forearm: g.add(mesh_forearm()),
@@ -2084,10 +2206,11 @@ pub fn run() -> u8 needs {
     let f_start = parse_u64_opt(env_str("HW_FRAME_START"))
     let f_end = parse_u64_opt(env_str("HW_FRAME_END"))
     let extended_style = parse_u64_default(env_str("HW_EXTENDED_STYLE"), 0u64) != 0u64
+    let desk_style = parse_u64_default(env_str("HW_DESK_STYLE"), 0u64)
     let clip_angle_deg = parse_f32_deg_default(env_str("HW_CLIP_ANGLE_DEG"), -115.0f32)
 
     let scene = try {
-        load_scene_from_timeline(timeline_path, assets_dir, cam_idx, aov_mode, spp, bounces, denoise, seed, f_start, f_end, extended_style, clip_angle_deg)?
+        load_scene_from_timeline(timeline_path, assets_dir, cam_idx, aov_mode, spp, bounces, denoise, seed, f_start, f_end, extended_style, desk_style, clip_angle_deg)?
     } catch {
         e => {
             std.sys.Stdio.eprintln("handwriting_studio error [${e.kind}]: ${e.detail}")
