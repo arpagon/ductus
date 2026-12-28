@@ -818,61 +818,69 @@ def _bake_regional_skin_maps(
     alb_g += 0.065 * n_macro + 0.028 * n_med + 0.013 * n_pore
     alb_b += 0.055 * n_macro + 0.024 * n_med + 0.012 * n_pore
 
-    # Subtle crease & valley darkening (knuckle folds, palmar lines, inter-digital webs)
-    crease_dark = np.clip(0.085 * palmar_crease + 0.045 * knuckle_wrinkle + 0.055 * web_prox, 0.0, 0.18)
+    # Subtle crease & valley darkening (crisper dorsal knuckle folds, palmar lines, inter-digital webs)
+    crease_dark = np.clip(0.095 * palmar_crease + 0.085 * knuckle_wrinkle + 0.070 * web_prox, 0.0, 0.24)
     alb_r -= crease_dark
     alb_g -= crease_dark * 1.15
-    alb_b -= crease_dark * 1.10
+    alb_b -= crease_dark * 1.12
 
-    alb_rgb = np.clip(np.column_stack([alb_r, alb_g, alb_b]), 0.62, 1.0)
+    alb_rgb = np.clip(np.column_stack([alb_r, alb_g, alb_b]), 0.58, 1.0)
 
     # ── 2. Roughness + SSS Tissue Map (linear RGBA8: R=roughness_mult, G=SSS_dermis, B=SSS_thin) ──
-    # Material3D.roughness ~0.46, multiplied by R in [0.74, 1.0] -> effective roughness [0.34, 0.46]
-    rough_r = 0.93 - 0.15 * tip_prox - 0.12 * knuckle_prox * dorsal + 0.07 * forearm_mask + 0.06 * palmar_crease + 0.07 * n_med + 0.04 * n_pore
-    rough_r = np.clip(rough_r, 0.72, 1.0)
+    # Material3D.roughness ~0.56, multiplied by R in [0.78, 1.0] -> effective matte natural skin [0.44, 0.56]
+    # Keep dry wrinkled dorsal knuckles slightly MORE matte (not waxy!) while smooth phalanges keep subtle sheen
+    rough_r = 0.90 - 0.10 * tip_prox + 0.09 * knuckle_wrinkle + 0.06 * forearm_mask + 0.07 * palmar_crease + 0.08 * n_med + 0.05 * n_pore
+    rough_r = np.clip(rough_r, 0.78, 1.0)
 
-    # G: dermis SSS coverage (higher on fleshy tips/webs/knuckles, slightly lower inside dry creases)
-    sss_g = 0.86 + 0.10 * tip_prox + 0.08 * web_prox - 0.08 * forearm_mask - 0.14 * palmar_crease
-    sss_g = np.clip(sss_g, 0.60, 0.98)
+    # G: dermis SSS coverage (higher on fleshy tips/webs, lower over taut knuckle folds & dry creases)
+    sss_g = 0.78 + 0.12 * tip_prox + 0.08 * web_prox - 0.10 * knuckle_wrinkle - 0.10 * forearm_mask - 0.16 * palmar_crease
+    sss_g = np.clip(sss_g, 0.50, 0.95)
 
-    # B: keep <= 0.12 so Bloodshot uses clean low-variance Christensen-Burley surface diffusion
-    # without noisy stochastic back-face flips at 24 spp on grazing bokeh finger edges!
-    sss_b = np.full(len(P), 0.08, dtype=np.float64)
+    # B: keep <= 0.10 so Bloodshot uses clean low-variance Christensen-Burley surface diffusion
+    sss_b = np.full(len(P), 0.06, dtype=np.float64)
     rough_sss = np.column_stack([rough_r, sss_g, sss_b])
 
     # ── 3. Ambient Occlusion Map (linear R) ──
-    ao_val = 1.0 - 0.24 * web_prox - 0.20 * palmar_crease - 0.11 * knuckle_wrinkle
-    ao_val = np.clip(ao_val, 0.58, 1.0)
+    ao_val = 1.0 - 0.30 * web_prox - 0.24 * palmar_crease - 0.22 * knuckle_wrinkle
+    ao_val = np.clip(ao_val, 0.48, 1.0)
 
-    # ── 4. Tangent-Space Skin Normal Map (subtle knuckle wrinkles, palmar creases, skin micro-grain) ──
+    # ── 4. Tangent-Space Skin Normal Map (distinct knuckle wrinkles, dorsal tendons, palmar creases, skin micro-grain) ──
     # Compute finite-difference height field along T and B in 3D so normal detail has ZERO UV seam!
     eps = 0.00025  # 0.25 mm finite difference step
     def _height_at(Q: np.ndarray) -> np.ndarray:
         qx, qy, qz = Q[:, 0], Q[:, 1], Q[:, 2]
-        # Micro skin grain + dermatoglyphics
-        h = 0.000045 * (_fbm3(qx * 680.0, qy * 680.0, qz * 680.0, octaves=2, seed=409) - 0.5)
-        h += 0.000028 * (_fbm3(qx * 260.0, qy * 260.0, qz * 260.0, octaves=2, seed=521) - 0.5)
-        # Dorsal knuckle organic transverse wrinkles (warped phase, localized strictly to joint pads)
+        # Micro skin grain + dermatoglyphics (reduced waxiness on closeups & medium shots)
+        h = 0.000075 * (_fbm3(qx * 620.0, qy * 620.0, qz * 620.0, octaves=2, seed=409) - 0.5)
+        h += 0.000048 * (_fbm3(qx * 240.0, qy * 240.0, qz * 240.0, octaves=2, seed=521) - 0.5)
+        # Dorsal knuckle organic transverse wrinkles + subtle oval joint pad relief
         n_w = _fbm3(qx * 190.0, qy * 190.0, qz * 190.0, octaves=2, seed=613) - 0.5
         kw = np.zeros(len(Q), dtype=np.float64)
+        k_bump = np.zeros(len(Q), dtype=np.float64)
         for j in knuckle_joints:
             dp = Q - ansur_lms[j][None, :]
             dist2 = np.sum(dp * dp, axis=1)
-            sig = 0.0060 if j in (5, 9, 13, 17) else 0.0044
-            freq = 1350.0 if j not in (5, 9, 13, 17) else 820.0
-            kw += np.sin(dp[:, 2] * freq + 2.6 * n_w) * np.exp(-0.5 * dist2 / (sig * sig))
-        h += 0.000055 * kw * dorsal
-        # Subtle dorsal extensor tendon ridges running from wrist toward knuckles 5, 9, 13, 17
+            is_mcp = j in (5, 9, 13, 17)
+            sig = 0.0068 if is_mcp else 0.0048
+            freq = 780.0 if is_mcp else 1280.0
+            env = np.exp(-0.5 * dist2 / (sig * sig))
+            kw += np.sin(dp[:, 2] * freq + 2.4 * n_w) * env
+            k_bump += (0.00022 if is_mcp else 0.00012) * env
+        h += (0.000135 * kw + k_bump) * dorsal
+        # Dorsal extensor tendon ridges running from wrist toward MCP knuckles (5, 9, 13, 17)
         for j in (5, 9, 13, 17):
             tx = ansur_lms[j, 0] * np.clip(qz / max(ansur_lms[j, 2], 1e-4), 0.0, 1.0)
-            t_env = np.exp(-0.5 * ((qx - tx) / 0.0032) ** 2) * np.clip((qz - 0.015) / 0.02, 0.0, 1.0) * np.clip((ansur_lms[j, 2] - qz) / 0.015, 0.0, 1.0)
-            h += 0.000085 * t_env * dorsal
+            t_env = (
+                np.exp(-0.5 * ((qx - tx) / 0.0030) ** 2)
+                * np.clip((qz - 0.014) / 0.018, 0.0, 1.0)
+                * np.clip((ansur_lms[j, 2] - qz) / 0.014, 0.0, 1.0)
+            )
+            h += 0.000165 * t_env * dorsal
         # Palmar flexion creases (indented grooves)
         pc1 = np.exp(-(((qz - 0.068 - 0.18 * qx) / 0.0020) ** 2))
         pc2 = np.exp(-(((qz - 0.052 + 0.22 * qx) / 0.0020) ** 2))
         pc3 = np.exp(-(((qx - 0.010 - 0.35 * (qz - 0.025)) / 0.0024) ** 2)) * np.clip((0.065 - qz) / 0.01, 0.0, 1.0)
         wc = np.exp(-(((qz + 0.002) / 0.0022) ** 2)) * palmar
-        h -= 0.00018 * (palm_zone * (pc1 + pc2 + 0.8 * pc3) + 0.6 * wc)
+        h -= 0.00022 * (palm_zone * (pc1 + pc2 + 0.8 * pc3) + 0.65 * wc)
         return h
 
     h0 = _height_at(P)
@@ -1407,5 +1415,32 @@ def prepare_hand_assets(mh_dir: Path, out_dir: Path) -> None:
     )
 
 
+def retexture_from_bin(bin_path: Path, out_dir: Path, tex_size: int = 1024) -> None:
+    """Deterministically re-bake regional skin & nail PBR maps directly from `mh_hand_v2.bin`."""
+    from handwriting_synth.hand_mesh import load_hand_rest_asset
+
+    asset = load_hand_rest_asset(bin_path)
+    weld_nrm = np.zeros((asset.num_welds, 3), dtype=np.float64)
+    for arr in (asset.tris_forearm, asset.tris_hand, asset.tris_nails):
+        p0 = asset.rest_pos[arr[:, 0]]
+        p1 = asset.rest_pos[arr[:, 1]]
+        p2 = asset.rest_pos[arr[:, 2]]
+        fn = np.cross(p1 - p0, p2 - p0)
+        for c in range(3):
+            np.add.at(weld_nrm, asset.weld_ids[arr[:, c]], fn)
+    weld_nrm /= np.maximum(np.linalg.norm(weld_nrm, axis=1, keepdims=True), 1e-12)
+    N_final = weld_nrm[asset.weld_ids]
+    ansur_lms = canonical_ansur_rest_landmarks(
+        asset.ref_hand_length_m * 1e3, asset.ref_hand_breadth_m * 1e3
+    )
+    skin_tris_all = np.vstack([asset.tris_forearm, asset.tris_hand])
+    out_dir.mkdir(parents=True, exist_ok=True)
+    _bake_regional_skin_maps(asset.rest_pos, N_final, asset.uvs, skin_tris_all, ansur_lms, out_dir, tex_size=tex_size)
+    print(f"Re-baked regional PBR textures from {bin_path} -> {out_dir}")
+
+
 if __name__ == "__main__":
-    prepare_hand_assets(EXP_ROOT / "third_party" / "makehuman", EXP_ROOT / "assets" / "hand")
+    if "--retexture-from-bin" in sys.argv:
+        retexture_from_bin(EXP_ROOT / "assets" / "hand" / "mh_hand_v2.bin", EXP_ROOT / "assets" / "hand")
+    else:
+        prepare_hand_assets(EXP_ROOT / "third_party" / "makehuman", EXP_ROOT / "assets" / "hand")

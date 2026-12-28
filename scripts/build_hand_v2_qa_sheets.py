@@ -112,12 +112,13 @@ def render_macro_closeups(out_dir: Path) -> None:
     cfg.writer.hand_mode = "skinned_v2"
     # Clean macro views at frame 120:
     #   cam 3: front-left close-up of pen grip, fingertip pad contact, aligned nails, pen tip & ink
-    #   cam 4: dorsal close-up of knuckles, inter-digital webbing, tapered separated fingers & skin texture
+    #   cam 4: dorsal close-up of knuckles, tendons, inter-digital webbing & non-waxy skin texture
+    #   cam 5: dedicated elevated radial-oblique macro close-up of the first web-space saddle & barrel contact
     cfg.cameras.append(
         CameraConfig(
             name="cam_03_closeup_grip_nails",
-            eye=(-0.095, 0.095, -0.085),
-            target=(0.018, 0.018, -0.005),
+            eye=(-0.090, 0.095, -0.085),
+            target=(0.025, 0.022, 0.004),
             fov_y_deg=30.0,
             f_stop=11.0,
             exposure=1.10,
@@ -126,9 +127,19 @@ def render_macro_closeups(out_dir: Path) -> None:
     cfg.cameras.append(
         CameraConfig(
             name="cam_04_closeup_dorsal_knuckles",
-            eye=(0.095, 0.165, -0.095),
-            target=(0.032, 0.025, 0.015),
+            eye=(0.115, 0.165, -0.105),
+            target=(0.068, 0.048, 0.015),
             fov_y_deg=30.0,
+            f_stop=11.0,
+            exposure=1.10,
+        )
+    )
+    cfg.cameras.append(
+        CameraConfig(
+            name="cam_05_closeup_web_saddle_right",
+            eye=(-0.035, 0.215, 0.115),
+            target=(0.045, 0.055, 0.026),
+            fov_y_deg=28.0,
             f_stop=11.0,
             exposure=1.10,
         )
@@ -153,7 +164,11 @@ def render_macro_closeups(out_dir: Path) -> None:
         "HW_FRAME_END": "120",
         "BLOODSHOT_TRACE": cfg.render.beauty_trace_backend,
     }
-    for ci, fname in ((3, "closeup_grip_nails_f0120.png"), (4, "closeup_dorsal_knuckles_f0120.png")):
+    for ci, fname in (
+        (3, "closeup_grip_nails_f0120.png"),
+        (4, "closeup_dorsal_knuckles_f0120.png"),
+        (5, "_tmp_web_right_f0120.png"),
+    ):
         out_p = out_dir / fname
         proc = subprocess.run(
             [str(bs_bin), "--size", "640x360", "--scale", "1", "--still", str(out_p), "--at", "f120"],
@@ -166,7 +181,139 @@ def render_macro_closeups(out_dir: Path) -> None:
         if proc.returncode != 0:
             raise RuntimeError(f"Close-up render failed: {proc.stderr}")
         print(f"Wrote {out_p}")
+
+    # Adjacent frames sheet (f119, f120, f121, f122) across overhead (cam 0) & web close-up (cam 5)
+    adj_frames = [119, 120, 121, 122]
+    adj_rows = []
+    for ci, cname in ((0, "cam_00_overhead"), (5, "cam_05_web_saddle_closeup")):
+        cols = []
+        for kf in adj_frames:
+            tmp_p = out_dir / f"_tmp_adj_c{ci}_f{kf}.png"
+            proc = subprocess.run(
+                [str(bs_bin), "--size", "640x360", "--scale", "1", "--still", str(tmp_p), "--at", f"f{kf}"],
+                cwd=str(bs_root),
+                env={
+                    **base_env,
+                    "HW_CAM": str(ci),
+                    "HW_AOV": "0",
+                    "HW_FRAME_START": str(kf),
+                    "HW_FRAME_END": str(kf),
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"Adjacent render failed: {proc.stderr}")
+            im = cv2.imread(str(tmp_p), cv2.IMREAD_COLOR)
+            tmp_p.unlink(missing_ok=True)
+            im_s = cv2.resize(im, (480, 270), interpolation=cv2.INTER_AREA)
+            fr_state = rig.frames[kf]
+            cols.append(_banner_panel(im_s, f"f{kf:03d} | {'DOWN' if fr_state.pen_down else 'UP'} | {cname}", banner_h=24))
+        adj_rows.append(np.hstack(cols))
+    adj_sheet = _resize_max_w(np.vstack(adj_rows), 1920)
+    adj_out = out_dir / "adjacent_frames_web_qa.png"
+    cv2.imwrite(str(adj_out), adj_sheet)
+    print(f"Wrote {adj_out} ({adj_sheet.shape[1]}x{adj_sheet.shape[0]})")
     tl_path.unlink(missing_ok=True)
+
+    # Left-handed web-saddle macro close-up (occluded_lateral f154) -> combine with right into 2-panel web QA sheet
+    cfg_l = SceneConfig.from_json(EXP_ROOT / "configs" / "occluded_lateral.json")
+    cfg_l.writer.hand_mode = "skinned_v2"
+    cfg_l.cameras.append(
+        CameraConfig(
+            name="cam_03_closeup_web_saddle_left",
+            eye=(0.035, 0.215, 0.125),
+            target=(-0.048, 0.056, 0.036),
+            fov_y_deg=28.0,
+            f_stop=11.0,
+            exposure=1.10,
+        )
+    )
+    traj_l = generate_trajectory(cfg_l, EXP_ROOT / "assets")
+    rig_l = solve_hand_rig(cfg_l, traj_l)
+    cams_l = build_camera_rig(cfg_l)
+    tl_l = out_dir / "_tmp_closeup_left_timeline.bin"
+    write_timeline_bin(cfg_l, traj_l, rig_l, cams_l, tl_l)
+    web_l_p = out_dir / "_tmp_web_left_f0154.png"
+    proc = subprocess.run(
+        [str(bs_bin), "--size", "640x360", "--scale", "1", "--still", str(web_l_p), "--at", "f154"],
+        cwd=str(bs_root),
+        env={
+            **os.environ,
+            "HW_TIMELINE": str(tl_l),
+            "HW_ASSETS_DIR": str(EXP_ROOT / "assets"),
+            "HW_SPP": str(cfg_l.render.beauty_spp),
+            "HW_BOUNCES": str(cfg_l.render.beauty_bounces),
+            "HW_DENOISE": str(cfg_l.render.beauty_denoise),
+            "HW_SEED": str(cfg_l.seed),
+            "HW_CAM": "3",
+            "HW_AOV": "0",
+            "HW_FRAME_START": "154",
+            "HW_FRAME_END": "154",
+            "BLOODSHOT_TRACE": cfg_l.render.beauty_trace_backend,
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"Left web close-up render failed: {proc.stderr}")
+    tl_l.unlink(missing_ok=True)
+
+    im_wr = cv2.imread(str(out_dir / "_tmp_web_right_f0120.png"), cv2.IMREAD_COLOR)
+    im_wl = cv2.imread(str(web_l_p), cv2.IMREAD_COLOR)
+    web_sheet = np.hstack([
+        _banner_panel(im_wr, "Right Dynamic Tripod Web Saddle Macro (visible_ink_tripod f120)"),
+        _banner_panel(im_wl, "Left Lateral Tripod Web Saddle Macro (occluded_lateral f154)"),
+    ])
+    web_out = out_dir / "closeup_web_saddle_qa.png"
+    cv2.imwrite(str(web_out), web_sheet)
+    (out_dir / "_tmp_web_right_f0120.png").unlink(missing_ok=True)
+    web_l_p.unlink(missing_ok=True)
+    print(f"Wrote {web_out} ({web_sheet.shape[1]}x{web_sheet.shape[0]})")
+
+    # 3-camera visual QA strip for inkless_quadrupod f100 (dynamic_quadrupod, fountain pen)
+    cfg_q = SceneConfig.from_json(EXP_ROOT / "configs" / "inkless_quadrupod.json")
+    cfg_q.writer.hand_mode = "skinned_v2"
+    traj_q = generate_trajectory(cfg_q, EXP_ROOT / "assets")
+    rig_q = solve_hand_rig(cfg_q, traj_q)
+    cams_q = build_camera_rig(cfg_q)
+    tl_q = out_dir / "_tmp_quad_timeline.bin"
+    write_timeline_bin(cfg_q, traj_q, rig_q, cams_q, tl_q)
+    q_cols = []
+    for ci, cam in enumerate(cams_q):
+        qp = out_dir / f"_tmp_quad_c{ci}.png"
+        proc = subprocess.run(
+            [str(bs_bin), "--size", "640x360", "--scale", "1", "--still", str(qp), "--at", "f100"],
+            cwd=str(bs_root),
+            env={
+                **os.environ,
+                "HW_TIMELINE": str(tl_q),
+                "HW_ASSETS_DIR": str(EXP_ROOT / "assets"),
+                "HW_SPP": str(cfg_q.render.beauty_spp),
+                "HW_BOUNCES": str(cfg_q.render.beauty_bounces),
+                "HW_DENOISE": str(cfg_q.render.beauty_denoise),
+                "HW_SEED": str(cfg_q.seed),
+                "HW_CAM": str(ci),
+                "HW_AOV": "0",
+                "HW_FRAME_START": "100",
+                "HW_FRAME_END": "100",
+                "BLOODSHOT_TRACE": cfg_q.render.beauty_trace_backend,
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"Quadrupod render failed: {proc.stderr}")
+        q_cols.append(_banner_panel(cv2.imread(str(qp), cv2.IMREAD_COLOR), f"skinned_v2 Quadrupod (fountain) | {cam.name} (f100)"))
+        qp.unlink(missing_ok=True)
+    tl_q.unlink(missing_ok=True)
+    q_sheet = _resize_max_w(np.hstack(q_cols), 1920)
+    q_out = out_dir / "quadrupod_f0100_qa.png"
+    cv2.imwrite(str(q_out), q_sheet)
+    print(f"Wrote {q_out} ({q_sheet.shape[1]}x{q_sheet.shape[0]})")
 
 
 def main() -> int:

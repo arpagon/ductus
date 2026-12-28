@@ -228,7 +228,7 @@ def _fk_finger_local(
 def _fk_thumb_local(
     root: np.ndarray, lengths: Tuple[float, float, float], q: np.ndarray
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Forward kinematics for thumb in canonical right-hand palm frame.
+    """Forward kinematics for thumb in canonical right-hand palm frame (legacy articulated_v1).
 
     q = [cmc_palmar_abd, cmc_opp_flex, mcp_flex, ip_flex].
     """
@@ -255,6 +255,35 @@ def _fk_thumb_local(
     return p_cmc, p_mcp, p_ip, p_tip
 
 
+def _fk_thumb_local_v2(
+    root: np.ndarray, lengths: Tuple[float, float, float], q: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Physiological open-web thumb FK for continuous `skinned_v2` hand.
+
+    Aligns MCP/IP palmar flexion (`bend_in`) opposite the dorsal thumbnail normal
+    (`+0.86 X_p - 0.48 Y_p`) so the dorsal IP knuckle arches naturally outward away
+    from the pen barrel while the fleshy palmar thumb pad presses flush on the grip.
+    Preserves exact rigid bone lengths (l1, l2, l3) and clinical AAOS/ASSH ROM bounds.
+    """
+    cmc_abd, cmc_opp, mcp_f, ip_f = float(q[0]), float(q[1]), float(q[2]), float(q[3])
+    l1, l2, l3 = lengths
+
+    base_dir = _unit(np.array([0.36, -0.32, 0.876], dtype=np.float64))
+    R_abd = _rot_axis(np.array([1.0, 0.0, 0.0], dtype=np.float64), cmc_abd * 0.72)
+    R_opp = _rot_axis(np.array([0.0, 1.0, 0.0], dtype=np.float64), -cmc_opp * 0.85)
+    R_cmc = R_opp @ R_abd
+
+    d1 = _unit(R_cmc @ base_dir)
+    bend_in = _unit(R_cmc @ _unit(np.array([-0.86, 0.35, -0.20], dtype=np.float64)))
+    bend_in = _unit(bend_in - np.dot(bend_in, d1) * d1)
+
+    p_cmc = root.copy()
+    p_mcp = p_cmc + l1 * d1
+    p_ip = p_mcp + l2 * (np.cos(mcp_f) * d1 + np.sin(mcp_f) * bend_in)
+    p_tip = p_ip + l3 * (np.cos(mcp_f + ip_f) * d1 + np.sin(mcp_f + ip_f) * bend_in)
+    return p_cmc, p_mcp, p_ip, p_tip
+
+
 def _solve_digit_ik(
     digit: str,
     root: np.ndarray,
@@ -266,6 +295,7 @@ def _solve_digit_ik(
     contact_frac: float = 1.0,
     splay_bias: float = 0.0,
     scaphoid_conv: float = 0.0,
+    thumb_v2: bool = False,
 ) -> Tuple[np.ndarray, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray], float]:
     """Warm-started damped Levenberg-Marquardt 4-DoF IK with strict clinical ROM clamping."""
     is_thumb = digit == "thumb"
@@ -273,11 +303,10 @@ def _solve_digit_ik(
     q_max = THUMB_ROM_MAX if is_thumb else FINGER_ROM_MAX
 
     def _eval(q_vec: np.ndarray) -> Tuple[np.ndarray, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
-        pts = (
-            _fk_thumb_local(root, lengths, q_vec)
-            if is_thumb
-            else _fk_finger_local(root, lengths, q_vec, splay_bias=splay_bias, scaphoid_conv=scaphoid_conv)
-        )
+        if is_thumb:
+            pts = _fk_thumb_local_v2(root, lengths, q_vec) if thumb_v2 else _fk_thumb_local(root, lengths, q_vec)
+        else:
+            pts = _fk_finger_local(root, lengths, q_vec, splay_bias=splay_bias, scaphoid_conv=scaphoid_conv)
         p_contact = (1.0 - contact_frac) * pts[2] + contact_frac * pts[3]
         return p_contact, pts
 
@@ -433,123 +462,236 @@ def solve_hand_rig(cfg: SceneConfig, traj: HandwritingTrajectory) -> RigTimeline
 
     scale = anth.hand_length_m / 0.186
     r_pen = cfg.pen.pen_radius_mm * 1e-3
+    is_v2 = cfg.writer.hand_mode == "skinned_v2"
 
-    # Natural ergonomic resting joint postures (radians) in canonical right-hand palm frame
-    # Note: In writing grasps, index/middle/ring adduct gently toward the pen barrel
-    q_rest_map = {
-        "thumb": np.deg2rad([16.0, 22.0, 22.0, 16.0]),
-        "index": np.deg2rad([-6.0, 46.0, 50.0, 26.0]),
-        "middle": np.deg2rad([4.0, 50.0, 54.0, 28.0]),
-        "ring": np.deg2rad([10.0 if grip == "dynamic_quadrupod" else -3.0, 54.0, 60.0, 34.0]),
-        "pinky": np.deg2rad([-6.0, 60.0, 68.0, 40.0]),
-    }
-    splay_map = {
-        "index": np.deg2rad(0.0),
-        "middle": np.deg2rad(0.0),
-        "ring": np.deg2rad(-2.0 if grip == "dynamic_quadrupod" else -5.0),
-        "pinky": np.deg2rad(-10.0),
-    }
-    # Physiological Kapandji scaphoid convergence during flexion (toward palm midline)
-    conv_map = {
-        "index": -0.18,
-        "middle": 0.0,
-        "ring": 0.16,
-        "pinky": 0.24,
-    }
-
-    # Evaluate canonical ergonomic grasp triad in palm local frame
-    _, _, _, th_ergo = _fk_thumb_local(anth.root_local_m["thumb"], anth.bone_lengths_m["thumb"], q_rest_map["thumb"])
-    _, _, _, ix_ergo = _fk_finger_local(
-        anth.root_local_m["index"], anth.bone_lengths_m["index"], q_rest_map["index"], splay_map["index"], conv_map["index"]
-    )
-    _, _, md_dip_e, md_tip_e = _fk_finger_local(
-        anth.root_local_m["middle"], anth.bone_lengths_m["middle"], q_rest_map["middle"], splay_map["middle"], conv_map["middle"]
-    )
-    md_ergo = 0.55 * md_dip_e + 0.45 * md_tip_e
-    _, _, rg_dip_e, rg_tip_e = _fk_finger_local(
-        anth.root_local_m["ring"], anth.bone_lengths_m["ring"], q_rest_map["ring"], splay_map["ring"], conv_map["ring"]
-    )
-    rg_ergo = 0.55 * rg_dip_e + 0.45 * rg_tip_e
-
-    if grip == "dynamic_quadrupod":
-        active_digits = ("thumb", "index", "middle", "ring")
-        # Quadrupod: pen crosses gently from ring (ulnar-lower) through middle to index (radial-upper)
-        p_grasp_l = 0.24 * th_ergo + 0.30 * ix_ergo + 0.24 * md_ergo + 0.22 * rg_ergo
-        d_grasp_along = 0.030 * scale
-        web_local = anth.web_saddle_local_m + np.array([0.004 * scale, 0.002 * scale, -0.003 * scale], dtype=np.float64)
-    elif grip == "lateral_tripod":
-        active_digits = ("thumb", "index", "middle")
-        p_grasp_l = 0.27 * th_ergo + 0.49 * ix_ergo + 0.24 * md_ergo
-        d_grasp_along = 0.028 * scale
-        web_local = anth.web_saddle_local_m.copy()
-    else:  # dynamic_tripod
-        active_digits = ("thumb", "index", "middle")
-        p_grasp_l = 0.27 * th_ergo + 0.49 * ix_ergo + 0.24 * md_ergo
-        d_grasp_along = 0.028 * scale
-        web_local = anth.web_saddle_local_m.copy()
-
-    # Exact pen axis in palm local frame: runs from grasp triad center -> first web-space saddle!
-    u_pen_l = _unit(web_local - p_grasp_l)
-
-    # Local barrel-aligned basis B_l = [e1_l=u_pen_l, e2_l=radial_perp, e3_l=e1 x e2]
-    e1_l = u_pen_l
-    e2_l = _unit(np.array([1.0, 0.0, 0.0], dtype=np.float64) - u_pen_l[0] * u_pen_l)
-    e3_l = _unit(np.cross(e1_l, e2_l))
-    B_l = np.column_stack((e1_l, e2_l, e3_l))
-
-    # World barrel-aligned basis B_w = [e1_w=u_pen_nom, e2_w=up_hint_perp, e3_w=e1 x e2]
-    e1_w = u_pen_nom
-    up_hint = _unit(np.array([-0.18, 0.96, 0.21], dtype=np.float64))
-    e2_w = _unit(up_hint - np.dot(up_hint, e1_w) * e1_w)
-    e3_w = _unit(np.cross(e1_w, e2_w))
-    B_w = np.column_stack((e1_w, e2_w, e3_w))
-
-    # Exact rigid palm orientation mapping u_pen_l -> u_pen_nom with det = +1
-    R_palm_base = B_w @ B_l.T
-
-    # Ergonomic wrist offset relative to pen-tip anchor
-    p_grasp_rel_w = d_grasp_along * u_pen_nom
-    wrist_rel_anchor = p_grasp_rel_w - (R_palm_base @ p_grasp_l)
-
-    # Refine active contact points on the barrel surface (radius = r_pen + r_pad) directly in local palm frame
-    ergo_pts_l = {
-        "thumb": th_ergo,
-        "index": ix_ergo,
-        "middle": md_ergo,
-        "ring": rg_ergo,
-    }
-    contact_frac_map = {
-        "thumb": 1.0,
-        "index": 1.0,
-        "middle": 0.65 if grip == "dynamic_quadrupod" else 0.45,
-        "ring": 0.45,
-    }
-
-    contact_spec: Dict[str, Tuple[float, float, float, float]] = {}
-    for d in active_digits:
-        rel_l = ergo_pts_l[d] - p_grasp_l
-        along = float(np.dot(rel_l, e1_l))
-        c2 = float(np.dot(rel_l, e2_l))
-        c3 = float(np.dot(rel_l, e3_l))
-        if grip == "lateral_tripod" and d == "thumb":
-            along += 0.002 * scale
-            c2 += 0.002 * scale
+    if is_v2:
+        # Continuous skinned_v2 anatomical open-web grasp:
+        # - Pen shaft rests ON the radial first web-space saddle (purlicue, outside the
+        #   2nd metacarpal) rather than passing through the solid palm body.
+        # - Contact targets use true hm08 pad thickness + actual rendered grip sleeve
+        #   outer radius (1.092 * r_pen) with explicit 3-point / 4-point equilibrium angles.
+        # - Whole hand tracks pen-up vertical lifts smoothly (0.92 * tip_y), while ulnar
+        #   pinky rests near the paper on pen-down strokes without penetrating y = 0.
+        B = anth.hand_breadth_m
+        palm_len = 0.515 * anth.hand_length_m
+        r_barrel_target = r_pen * 1.092
+        pad_radii_eff = {
+            "thumb": 0.0064 * scale,
+            "index": 0.0046 * scale,
+            "middle": (0.0048 if grip == "dynamic_quadrupod" else 0.0064) * scale,
+            "ring": 0.0064 * scale,
+            "pinky": 0.0052 * scale,
+        }
         if grip == "dynamic_quadrupod":
-            if d == "index":
-                c2 = 0.98
-                c3 = 0.20
-            elif d == "ring":
-                along -= 0.006 * scale
-                c2 = -0.98
-                c3 = -0.20
-        rad_len = float(np.hypot(c2, c3))
-        if rad_len > 1e-6:
-            c2 /= rad_len
-            c3 /= rad_len
+            q_rest_map = {
+                "thumb": np.deg2rad([28.0, 6.0, 18.0, 18.0]),
+                "index": np.deg2rad([0.0, 44.0, 50.0, 26.0]),
+                "middle": np.deg2rad([6.0, 46.0, 52.0, 26.0]),
+                "ring": np.deg2rad([10.0, 50.0, 56.0, 28.0]),
+                "pinky": np.deg2rad([-6.0, 60.0, 66.0, 38.0]),
+            }
+        elif grip == "lateral_tripod":
+            q_rest_map = {
+                "thumb": np.deg2rad([26.0, 8.0, 20.0, 20.0]),
+                "index": np.deg2rad([2.0, 44.0, 50.0, 26.0]),
+                "middle": np.deg2rad([6.0, 48.0, 54.0, 26.0]),
+                "ring": np.deg2rad([-2.0, 58.0, 64.0, 36.0]),
+                "pinky": np.deg2rad([-6.0, 62.0, 68.0, 40.0]),
+            }
         else:
-            c2, c3 = 1.0, 0.0
-        d_along = float(np.clip(d_grasp_along + along, 0.015 * scale, 0.044 * scale))
-        contact_spec[d] = (d_along, c2, c3, contact_frac_map[d])
+            q_rest_map = {
+                "thumb": np.deg2rad([28.0, 6.0, 18.0, 18.0]),
+                "index": np.deg2rad([2.0, 44.0, 50.0, 26.0]),
+                "middle": np.deg2rad([6.0, 48.0, 54.0, 26.0]),
+                "ring": np.deg2rad([-2.0, 58.0, 64.0, 36.0]),
+                "pinky": np.deg2rad([-6.0, 62.0, 68.0, 40.0]),
+            }
+        splay_map = {
+            "index": np.deg2rad(0.0),
+            "middle": np.deg2rad(0.0),
+            "ring": np.deg2rad(2.0 if grip == "dynamic_quadrupod" else -5.0),
+            "pinky": np.deg2rad(-10.0),
+        }
+        conv_map = {
+            "index": -0.08,
+            "middle": 0.0,
+            "ring": 0.22 if grip == "dynamic_quadrupod" else 0.16,
+            "pinky": 0.24,
+        }
+
+        _, _, _, th_ergo = _fk_thumb_local_v2(
+            anth.root_local_m["thumb"], anth.bone_lengths_m["thumb"], q_rest_map["thumb"]
+        )
+        _, _, _, ix_ergo = _fk_finger_local(
+            anth.root_local_m["index"], anth.bone_lengths_m["index"], q_rest_map["index"], splay_map["index"], conv_map["index"]
+        )
+        _, _, md_dip_e, md_tip_e = _fk_finger_local(
+            anth.root_local_m["middle"], anth.bone_lengths_m["middle"], q_rest_map["middle"], splay_map["middle"], conv_map["middle"]
+        )
+        md_ergo = 0.20 * md_dip_e + 0.80 * md_tip_e
+        _, _, rg_dip_e, rg_tip_e = _fk_finger_local(
+            anth.root_local_m["ring"], anth.bone_lengths_m["ring"], q_rest_map["ring"], splay_map["ring"], conv_map["ring"]
+        )
+        rg_ergo = 0.20 * rg_dip_e + 0.80 * rg_tip_e
+
+        if grip == "dynamic_quadrupod":
+            active_digits = ("thumb", "index", "middle", "ring")
+            p_grasp_l = 0.24 * th_ergo + 0.24 * ix_ergo + 0.26 * md_ergo + 0.26 * rg_ergo
+            d_grasp_along = 0.030 * scale
+            web_local = np.array([0.54 * B, 0.01 * B, 0.82 * palm_len], dtype=np.float64)
+            contact_spec: Dict[str, Tuple[float, float, float, float]] = {
+                "thumb": (0.031 * scale, 0.10, 0.995, 1.0),
+                "index": (0.032 * scale, 0.86, -0.510, 1.0),
+                "middle": (0.026 * scale, 0.10, -0.995, 0.84),
+                "ring": (0.025 * scale, -0.88, -0.475, 0.80),
+            }
+        elif grip == "lateral_tripod":
+            active_digits = ("thumb", "index", "middle")
+            p_grasp_l = 0.30 * th_ergo + 0.40 * ix_ergo + 0.30 * md_ergo
+            d_grasp_along = 0.029 * scale
+            web_local = np.array([0.525 * B, 0.01 * B, 0.82 * palm_len], dtype=np.float64)
+            contact_spec = {
+                "thumb": (0.032 * scale, 0.34, 0.940, 1.0),
+                "index": (0.029 * scale, 0.76, -0.650, 1.0),
+                "middle": (0.025 * scale, -0.86, -0.510, 0.80),
+            }
+        else:  # dynamic_tripod
+            active_digits = ("thumb", "index", "middle")
+            p_grasp_l = 0.30 * th_ergo + 0.40 * ix_ergo + 0.30 * md_ergo
+            d_grasp_along = 0.029 * scale
+            web_local = np.array([0.525 * B, 0.01 * B, 0.82 * palm_len], dtype=np.float64)
+            contact_spec = {
+                "thumb": (0.030 * scale, 0.08, 0.997, 1.0),
+                "index": (0.029 * scale, 0.78, -0.626, 1.0),
+                "middle": (0.025 * scale, -0.86, -0.510, 0.80),
+            }
+
+        u_pen_l = _unit(web_local - p_grasp_l)
+        e1_l = u_pen_l
+        e2_l = _unit(np.array([1.0, 0.0, 0.0], dtype=np.float64) - u_pen_l[0] * u_pen_l)
+        e3_l = _unit(np.cross(e1_l, e2_l))
+        B_l = np.column_stack((e1_l, e2_l, e3_l))
+
+        e1_w = u_pen_nom
+        up_hint = _unit(np.array([-0.18, 0.96, 0.21], dtype=np.float64))
+        e2_w = _unit(up_hint - np.dot(up_hint, e1_w) * e1_w)
+        e3_w = _unit(np.cross(e1_w, e2_w))
+        B_w = np.column_stack((e1_w, e2_w, e3_w))
+        R_palm_base = B_w @ B_l.T
+
+        p_grasp_rel_w = d_grasp_along * u_pen_nom
+        wrist_rel_anchor = p_grasp_rel_w - (R_palm_base @ p_grasp_l)
+        web_target_local = web_local
+        wrist_lift_gain = 0.92
+    else:
+        # Legacy articulated_v1 path (100% bit-for-bit preserved!)
+        r_barrel_target = r_pen
+        pad_radii_eff = anth.pad_radii_m
+        q_rest_map = {
+            "thumb": np.deg2rad([16.0, 22.0, 22.0, 16.0]),
+            "index": np.deg2rad([-6.0, 46.0, 50.0, 26.0]),
+            "middle": np.deg2rad([4.0, 50.0, 54.0, 28.0]),
+            "ring": np.deg2rad([10.0 if grip == "dynamic_quadrupod" else -3.0, 54.0, 60.0, 34.0]),
+            "pinky": np.deg2rad([-6.0, 60.0, 68.0, 40.0]),
+        }
+        splay_map = {
+            "index": np.deg2rad(0.0),
+            "middle": np.deg2rad(0.0),
+            "ring": np.deg2rad(-2.0 if grip == "dynamic_quadrupod" else -5.0),
+            "pinky": np.deg2rad(-10.0),
+        }
+        conv_map = {
+            "index": -0.18,
+            "middle": 0.0,
+            "ring": 0.16,
+            "pinky": 0.24,
+        }
+
+        _, _, _, th_ergo = _fk_thumb_local(anth.root_local_m["thumb"], anth.bone_lengths_m["thumb"], q_rest_map["thumb"])
+        _, _, _, ix_ergo = _fk_finger_local(
+            anth.root_local_m["index"], anth.bone_lengths_m["index"], q_rest_map["index"], splay_map["index"], conv_map["index"]
+        )
+        _, _, md_dip_e, md_tip_e = _fk_finger_local(
+            anth.root_local_m["middle"], anth.bone_lengths_m["middle"], q_rest_map["middle"], splay_map["middle"], conv_map["middle"]
+        )
+        md_ergo = 0.55 * md_dip_e + 0.45 * md_tip_e
+        _, _, rg_dip_e, rg_tip_e = _fk_finger_local(
+            anth.root_local_m["ring"], anth.bone_lengths_m["ring"], q_rest_map["ring"], splay_map["ring"], conv_map["ring"]
+        )
+        rg_ergo = 0.55 * rg_dip_e + 0.45 * rg_tip_e
+
+        if grip == "dynamic_quadrupod":
+            active_digits = ("thumb", "index", "middle", "ring")
+            p_grasp_l = 0.24 * th_ergo + 0.30 * ix_ergo + 0.24 * md_ergo + 0.22 * rg_ergo
+            d_grasp_along = 0.030 * scale
+            web_local = anth.web_saddle_local_m + np.array([0.004 * scale, 0.002 * scale, -0.003 * scale], dtype=np.float64)
+        elif grip == "lateral_tripod":
+            active_digits = ("thumb", "index", "middle")
+            p_grasp_l = 0.27 * th_ergo + 0.49 * ix_ergo + 0.24 * md_ergo
+            d_grasp_along = 0.028 * scale
+            web_local = anth.web_saddle_local_m.copy()
+        else:  # dynamic_tripod
+            active_digits = ("thumb", "index", "middle")
+            p_grasp_l = 0.27 * th_ergo + 0.49 * ix_ergo + 0.24 * md_ergo
+            d_grasp_along = 0.028 * scale
+            web_local = anth.web_saddle_local_m.copy()
+
+        u_pen_l = _unit(web_local - p_grasp_l)
+        e1_l = u_pen_l
+        e2_l = _unit(np.array([1.0, 0.0, 0.0], dtype=np.float64) - u_pen_l[0] * u_pen_l)
+        e3_l = _unit(np.cross(e1_l, e2_l))
+        B_l = np.column_stack((e1_l, e2_l, e3_l))
+
+        e1_w = u_pen_nom
+        up_hint = _unit(np.array([-0.18, 0.96, 0.21], dtype=np.float64))
+        e2_w = _unit(up_hint - np.dot(up_hint, e1_w) * e1_w)
+        e3_w = _unit(np.cross(e1_w, e2_w))
+        B_w = np.column_stack((e1_w, e2_w, e3_w))
+        R_palm_base = B_w @ B_l.T
+
+        p_grasp_rel_w = d_grasp_along * u_pen_nom
+        wrist_rel_anchor = p_grasp_rel_w - (R_palm_base @ p_grasp_l)
+
+        ergo_pts_l = {
+            "thumb": th_ergo,
+            "index": ix_ergo,
+            "middle": md_ergo,
+            "ring": rg_ergo,
+        }
+        contact_frac_map = {
+            "thumb": 1.0,
+            "index": 1.0,
+            "middle": 0.65 if grip == "dynamic_quadrupod" else 0.45,
+            "ring": 0.45,
+        }
+
+        contact_spec = {}
+        for d in active_digits:
+            rel_l = ergo_pts_l[d] - p_grasp_l
+            along = float(np.dot(rel_l, e1_l))
+            c2 = float(np.dot(rel_l, e2_l))
+            c3 = float(np.dot(rel_l, e3_l))
+            if grip == "lateral_tripod" and d == "thumb":
+                along += 0.002 * scale
+                c2 += 0.002 * scale
+            if grip == "dynamic_quadrupod":
+                if d == "index":
+                    c2 = 0.98
+                    c3 = 0.20
+                elif d == "ring":
+                    along -= 0.006 * scale
+                    c2 = -0.98
+                    c3 = -0.20
+            rad_len = float(np.hypot(c2, c3))
+            if rad_len > 1e-6:
+                c2 /= rad_len
+                c3 /= rad_len
+            else:
+                c2, c3 = 1.0, 0.0
+            d_along = float(np.clip(d_grasp_along + along, 0.015 * scale, 0.044 * scale))
+            contact_spec[d] = (d_along, c2, c3, contact_frac_map[d])
+        web_target_local = anth.web_saddle_local_m
+        wrist_lift_gain = 0.65
 
     prev_q: Dict[str, np.ndarray | None] = {d: None for d in ("thumb", "index", "middle", "ring", "pinky")}
     frames_out: List[FrameRigState] = []
@@ -580,11 +722,11 @@ def solve_hand_rig(cfg: SceneConfig, traj: HandwritingTrajectory) -> RigTimeline
             np.array([1.0, 0.0, 0.0]), wrist_pitch
         ) @ R_palm_base
 
-        # Wrist tracks anchor horizontally and lifts with 65% of vertical pen-up excursion
-        p_wrist_c = anc_c + wrist_rel_anchor + np.array([0.0, 0.65 * p_tip_c[1], 0.0], dtype=np.float64)
+        # Wrist tracks anchor horizontally and lifts with vertical pen-up excursion
+        p_wrist_c = anc_c + wrist_rel_anchor + np.array([0.0, wrist_lift_gain * p_tip_c[1], 0.0], dtype=np.float64)
 
         # Dynamic pen axis: points from exact pen tip toward moving anatomical first web-space saddle
-        p_web_c = p_wrist_c + R_palm @ anth.web_saddle_local_m
+        p_web_c = p_wrist_c + R_palm @ web_target_local
         raw_axis = _unit(p_web_c - p_tip_c)
         # Keep elevation strictly within natural empirical bounds [45, 65] deg
         elev = float(np.arcsin(np.clip(raw_axis[1], -1.0, 1.0)))
@@ -618,12 +760,12 @@ def solve_hand_rig(cfg: SceneConfig, traj: HandwritingTrajectory) -> RigTimeline
             idxs = digit_idx_map[digit]
             root_l = anth.root_local_m[digit]
             lens = anth.bone_lengths_m[digit]
-            r_pad = anth.pad_radii_m[digit]
+            r_pad = pad_radii_eff[digit]
 
             if digit in active_digits:
                 d_along, c2, c3, c_frac = contact_spec[digit]
                 rad_dir = _unit(c2 * e2_c + c3 * e3_c)
-                p_target_w = p_tip_c + d_along * u_pen_c + (r_pen + r_pad) * rad_dir
+                p_target_w = p_tip_c + d_along * u_pen_c + (r_barrel_target + r_pad) * rad_dir
                 p_target_w[1] = max(float(p_target_w[1]), r_pad + 0.001)
                 p_target_l = R_palm.T @ (p_target_w - p_wrist_c)
 
@@ -639,12 +781,14 @@ def solve_hand_rig(cfg: SceneConfig, traj: HandwritingTrajectory) -> RigTimeline
                     contact_frac=c_frac,
                     splay_bias=splay_map.get(digit, 0.0),
                     scaphoid_conv=conv_map.get(digit, 0.0),
+                    thumb_v2=is_v2,
                 )
                 pts_w = [p_wrist_c + R_palm @ pt for pt in pts_l]
                 grasp_errors_mm[digit] = err_mm
             else:
                 q_sol = q_rest_map[digit].copy()
-                ripple = 0.05 * np.sin(2.0 * np.pi * 0.45 * t_sec + (0.5 if digit == "pinky" else 0.0))
+                ripple_amp = 0.04 if is_v2 else 0.05
+                ripple = ripple_amp * np.sin(2.0 * np.pi * 0.45 * t_sec + (0.5 if digit == "pinky" else 0.0))
                 q_sol[1] = float(np.clip(q_sol[1] + ripple, FINGER_ROM_MIN[1], FINGER_ROM_MAX[1]))
                 q_sol[2] = float(np.clip(q_sol[2] + ripple, FINGER_ROM_MIN[2], FINGER_ROM_MAX[2]))
                 pts_l = _fk_finger_local(
@@ -652,13 +796,15 @@ def solve_hand_rig(cfg: SceneConfig, traj: HandwritingTrajectory) -> RigTimeline
                 )
                 pts_w = [p_wrist_c + R_palm @ pt for pt in pts_l]
 
-                # Ensure non-penetration above paper plane (y >= 0.85 * r_pad)
-                min_y_allowed = 0.85 * r_pad
+                # Ensure non-penetration above paper plane
+                min_y_allowed = (0.0062 * scale) if is_v2 else (0.85 * r_pad)
+                step_inc = 0.02 if is_v2 else 0.025
+                max_steps = 35 if is_v2 else 30
                 if min(float(p[1]) for p in pts_w) < min_y_allowed:
-                    for step in range(1, 30):
+                    for step in range(1, max_steps):
                         q_try = q_sol.copy()
-                        q_try[1] = float(np.clip(q_sol[1] + step * 0.025, FINGER_ROM_MIN[1], FINGER_ROM_MAX[1]))
-                        q_try[2] = float(np.clip(q_sol[2] + step * 0.025, FINGER_ROM_MIN[2], FINGER_ROM_MAX[2]))
+                        q_try[1] = float(np.clip(q_sol[1] + step * step_inc, FINGER_ROM_MIN[1], FINGER_ROM_MAX[1]))
+                        q_try[2] = float(np.clip(q_sol[2] + step * step_inc, FINGER_ROM_MIN[2], FINGER_ROM_MAX[2]))
                         pts_l_try = _fk_finger_local(
                             root_l, lens, q_try, splay_bias=splay_map.get(digit, 0.0), scaphoid_conv=conv_map.get(digit, 0.0)
                         )

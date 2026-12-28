@@ -528,7 +528,7 @@ priv fn deform_hand_pose_v2(
 
     let bone_mids = Vec.with_capacity<bloodshot.V3>(NUM_BONES)
     bone_mids.push(lms[0].lerp(lms[21], 0.5))
-    bone_mids.push(lms[0].lerp(lms[9], 0.5).sub(unit_safe(pn_raw).mul(0.018)))
+    bone_mids.push(lms[0].lerp(lms[9], 0.5).sub(unit_safe(pn_raw).mul(0.012)))
     for d in 0..5u64 {
         let base_j = 1u64 + d * 4u64
         bone_mids.push(lms[base_j].lerp(lms[base_j + 1u64], 0.5))
@@ -577,43 +577,52 @@ priv fn deform_hand_pose_v2(
         let p_rot = p0.add(rv.cross(rv.cross(p0).add(p0.mul(br_w))).mul(2.0))
         let pw = p_rot.add(t_vec)
 
-        // Pen barrel soft-tissue contact conformity
+        // Pen barrel soft-tissue pad conformity against exact upper envelope of Bloodshot's 5-part pen
         let rel_pen = pw.sub(tip_c)
         let s_al = rel_pen.dot(ax_c)
-        if s_al >= 0.006 && s_al <= pen_length - 0.003 {
+        if s_al >= 0.002 && s_al <= pen_length - 0.002 {
             let proj = tip_c.add(ax_c.mul(s_al))
             let radial = pw.sub(proj)
             let r_dist = radial.length()
-            let r_loc = if s_al < 0.0085 {
-                pen_radius * 0.46 * ui.clamp01(s_al / 0.0085)
-            } else if s_al < 0.0225 {
-                pen_radius * (0.46 + 0.56 * (s_al - 0.0085) / 0.014)
+            let r_loc = if s_al < 0.0080 {
+                pen_radius * 0.46 * ui.clamp01(s_al / 0.0080)
+            } else if s_al < 0.0129 {
+                pen_radius * (0.46 + 0.10 * (s_al - 0.0080) / 0.0049)
+            } else if s_al < 0.01808 {
+                pen_radius * (0.56 + 0.28 * (s_al - 0.0129) / 0.00518)
+            } else if s_al < 0.0215 {
+                pen_radius * (0.84 + 0.16 * (s_al - 0.01808) / 0.00342)
+            } else if s_al < 0.02582 {
+                pen_radius * (1.00 + 0.071 * (s_al - 0.0215) / 0.00432)
+            } else if s_al < 0.0395 {
+                pen_radius * (1.071 + 0.0204 * (s_al - 0.02582) / 0.01368)
+            } else if s_al < 0.05318 {
+                pen_radius * (1.0914 - 0.0306 * (s_al - 0.0395) / 0.01368)
+            } else if s_al < 0.0575 {
+                pen_radius * (1.0608 - 0.0608 * (s_al - 0.05318) / 0.00432)
             } else {
-                pen_radius * 1.06
+                pen_radius * 1.00
             }
-            let r_clear = r_loc + 0.00022
+            let r_clear = r_loc + 0.00035
             if r_dist < r_clear {
                 let b_mid = bone_mids[bi0]
                 let b_rel0 = b_mid.sub(proj)
                 let b_rel = b_rel0.sub(ax_c.mul(b_rel0.dot(ax_c)))
                 let b_dir = unit_safe(b_rel)
                 let r_dir = if r_dist > 1.0e-7 { radial.mul(1.0 / r_dist) } else { b_dir }
-                let out_dir = if r_dir.dot(b_dir) > 0.25 {
-                    unit_safe(r_dir.mul(0.70).add(b_dir.mul(0.30)))
-                } else {
-                    b_dir
-                }
+                let w_r = ui.clamp01((r_dist - 0.0005) / 0.0015)
+                let out_dir = unit_safe(r_dir.mul(w_r).add(b_dir.mul(1.0 - w_r)))
                 pw = proj.add(out_dir.mul(r_clear))
             }
         }
 
-        // Paper plane soft-tissue cushion floor (y >= 0.00020 m strictly)
-        let y_floor = 0.00020f32
-        let y_soft = 0.00220f32
+        // Paper plane soft-tissue cushion floor (y >= 0.00025 m strictly)
+        let y_floor = 0.00025f32
+        let y_soft = 0.00180f32
         if pw.y < y_soft {
             let tc = std.num.min<f32>(2.0, std.num.max<f32>(0.0, (y_soft - pw.y) / (y_soft - y_floor)))
             let rem = std.num.max<f32>(0.0, 1.0 - 0.5 * tc)
-            let lifted = y_floor + 0.00035 * rem * rem
+            let lifted = y_floor + 0.00025 * rem * rem
             let ny_v = if pw.y > lifted { pw.y } else { lifted }
             pw = v(pw.x, if ny_v < y_floor { y_floor } else { ny_v }, pw.z)
         }
@@ -967,19 +976,19 @@ impl bloodshot.Painter for StudioRig {
                     albedo: r.skin_lin,
                     albedo_map: r.skin_alb_map,
                     normal_map: r.skin_nrm_map,
-                    normal_strength: 1.05,
-                    roughness: 0.46,
+                    normal_strength: 1.45,
+                    roughness: 0.56,
                     roughness_map: r.skin_rgh_map,
                     ao_map: r.skin_ao_map,
-                    ao_strength: 0.72,
+                    ao_strength: 0.85,
                     base_ior: 1.40,
-                    diffuse_roughness: 0.30,
+                    diffuse_roughness: 0.38,
                     subsurface: 0.0,
-                    subsurface_radius: if r.aov_mode { v(0.0, 0.0, 0.0) } else { v(0.0018, 0.00095, 0.00060) },
-                    clearcoat: 0.10,
-                    coat_roughness: 0.36,
-                    fuzz_weight: 0.05,
-                    fuzz_roughness: 0.55,
+                    subsurface_radius: if r.aov_mode { v(0.0, 0.0, 0.0) } else { v(0.00125, 0.00062, 0.00038) },
+                    clearcoat: 0.035,
+                    coat_roughness: 0.46,
+                    fuzz_weight: 0.06,
+                    fuzz_roughness: 0.62,
                     fuzz_color: r.skin_lin,
                 }
             } else {
