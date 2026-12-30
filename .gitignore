@@ -31,12 +31,7 @@ models/
 checkpoints/
 weights/
 cache/videos/
-outputs/heavy/
-outputs/*/aov/
-outputs/*/bloodshot_input/
-outputs/*/videos/
-outputs/*/diagnostics/still_*.png
-outputs/*/annotations.json
+/outputs/
 
 # Large generated outputs, model artifacts, and local databases
 *.mp4

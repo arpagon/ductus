@@ -9,7 +9,8 @@ Binary format `timeline.bin` (little-endian IEEE-754 f32 / u32):
       4: num_cameras
       5: num_ink_segments
       6: num_occluders
-      7: flags (bit0=ink_visible, bit1=left_handed, bits2..3=pen_type, bits4..5=paper_style)
+      7: flags (bit0=ink_visible, bit1=left_handed, bits2..3=pen_type, bits4..5=paper_style,
+                 bit6=skinned_v2, bit7=use_hdri)
       8..15: f32 paper_width, paper_depth, skin_r, skin_g, skin_b, ink_r, ink_g, ink_b
   - Extended Material Header: 16 f32 (64 bytes):
       0..2: barrel_rgb (sRGB)

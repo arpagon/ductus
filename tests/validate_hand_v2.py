@@ -4,20 +4,20 @@
 Verifies all acceptance criteria (M1-M8) with independent triangle-level pen intersection
 checks against Bloodshot's exact 5-part rendered pen profile & lathe mesh, explicit
 negative control, real posed M1 seam measurements, full biomechanical ROM/smoothness
-verification, and exact pixel-center M5 ray-cast parity — without lowering any threshold:
+verification, and an M5 comparison against pixel-center rays:
 
   M1:  Actually measured posed wrist-seam, UV-seam, and nail-boundary continuity
   M2:  Rendered surface paper non-penetration across all frames of 6 combos + 3 benchmarks
   M2b: Ulnar support grounding on pen-down vs clean vertical lift on pen-up across all 9 cases
   M3n: Negative control — synthetic triangle crossing pen with all 3 vertices outside
   M3a: Independent triangle-level + pen-axis + exact tri-tri non-interpenetration against
-       exact rendered pen profile (tip, cone, grip bulge, barrel, cap) across all frames
+       rendered pen profile across all frames; triangle pairs sampled at stride 5
   M3b: Active digit non-floating contact against exact rendered pen profile (legacy M3b)
   M3c: Active digit actual triangle-surface & exact 3D pen-mesh contact (~0.1-0.2 mm) + nail clearance
   M3d: Negative control — naive blanket r_clear reduction without triangle-chord safety causes crossings
   M4a: 21-landmark-to-surface anatomical consistency
   M4b: Biomechanical rig integrity (0 ROM violations, <0.1% bone drift, smoothness, IK)
-  M5:  Beauty + pinhole AOV parity + exact pixel-center Python-vs-Bloodshot ray-cast parity
+  M5:  Beauty + pinhole AOV comparison with Python pixel-center depth estimates
   M6:  Bit-exact SHA-256 deterministic replay on GPU wgpu beauty + CPU pinhole AOV
   M7:  Photometric quality (`--lint CLEAN`, dynamic range >= 0.15, paper cast shadow >= 0.04)
   M8:  Legacy `articulated_v1` bit-exact preservation & baseline outputs intact
@@ -648,10 +648,10 @@ def check_m5_and_m7_rendered_outputs(asset_path: Path) -> List[Dict[str, Any]]:
             )
         )
 
-    # Exact pixel-center Python hand_mesh.py vs Bloodshot CPU pinhole depth EXR ray-cast parity check!
-    # Verified against Bloodshot `guide.c:114` (`axis_ray(l, px+0.5, py+0.5, W, H)`) and `cameras.py:124`
-    # (`cx=(W-1)/2, cy=(H-1)/2`): `cam.unproject_pixel(px, py, 1.0)` is the EXACT integer-centered pixel ray
-    # (no +0.5 shift!). Compare shift=0.0 vs shifted +0.5 to prove zero half-pixel bias.
+    # Compare Python center rays with single-sample EXR depths. The renderer
+    # may jitter a ray within its pixel, so this is a statistical comparison.
+    # Integer indices denote pixel centers in the OpenCV projection. The +0.5
+    # alternative is a sensitivity check, not a measurement of subpixel offsets.
     cfg = SceneConfig.from_json(EXP_ROOT / "configs" / "visible_ink_tripod.json")
     cfg.writer.hand_mode = "skinned_v2"
     traj = generate_trajectory(cfg, EXP_ROOT / "assets")
@@ -763,7 +763,7 @@ def check_m6_determinism_and_m8_legacy() -> List[Dict[str, Any]]:
         cfg_v1.cameras = [cfg_v1.cameras[0]]
         mv1 = run_generation_pipeline(cfg_v1, EXP_ROOT, tmp / "v1_legacy", render_videos=True, selected_frames=[25])
 
-        # Verify articulated_v1 rig landmarks on visible_ink_tripod f120 are bit-exact with committed baseline!
+        # Verify articulated_v1 rig landmarks on visible_ink_tripod f120 are bit-exact with the generated reference run.
         cfg_b = SceneConfig.from_json(EXP_ROOT / "configs" / "visible_ink_tripod.json")
         rig_b = solve_hand_rig(cfg_b, generate_trajectory(cfg_b, EXP_ROOT / "assets"))
         base_ann = json.loads((EXP_ROOT / "outputs" / "visible_ink_tripod" / "annotations.json").read_text(encoding="utf-8"))
@@ -810,7 +810,7 @@ def main() -> int:
     print("Running M1-M4: All-frame posed seams, paper, negative control, triangle-level pen/web, contact & ROM across 6 combos + 3 benchmarks ...")
     all_checks.extend(check_m1_to_m4_all_grasps_and_benchmarks(asset_path))
 
-    print("Running M5 & M7: AOV semantic/depth parity, exact pixel-center Python-vs-Bloodshot ray-cast parity, and photometrics ...")
+    print("Running M5 & M7: AOV semantic/depth parity, pixel-center depth comparison, and photometrics ...")
     all_checks.extend(check_m5_and_m7_rendered_outputs(asset_path))
 
     print("Running M6 & M8: Bit-exact skinned_v2 determinism replay and legacy articulated_v1 bit-exact preservation ...")

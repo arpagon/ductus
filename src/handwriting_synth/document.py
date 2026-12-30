@@ -38,8 +38,8 @@ def render_document(
     In visible-ink mode, renders exact pressure-modulated strokes onto the paper sheet.
     In inkless mode (`cfg.pen.ink_visible == False`), renders the unmarked paper sheet
     in PNG (faithfully reflecting zero physical ink deposition) while exporting the
-    stroke geometry in SVG with `data-ink-visible="false"` and faint dashed guide paths
-    only in a separate non-ink metadata group (`visibility="hidden"`).
+    stroke geometry in SVG with `data-ink-visible="false"` in a separate non-ink
+    metadata group (`visibility="hidden"`).
     """
     out_png.parent.mkdir(parents=True, exist_ok=True)
     out_svg.parent.mkdir(parents=True, exist_ok=True)
@@ -154,8 +154,8 @@ def render_document(
     out_svg.write_text("\n".join(svg_lines) + "\n", encoding="utf-8")
 
     return {
-        "png_path": str(out_png),
-        "svg_path": str(out_svg),
+        "png_path": out_png.name,
+        "svg_path": out_svg.name,
         "width_px": w_px,
         "height_px": h_px,
         "px_per_mm": px_per_mm,

@@ -1,5 +1,7 @@
-"""Lossless Bloodshot AOV EXR decoder (depth, semantic & instance segmentation) and
-dual-verified pen-tip visibility / occlusion analysis.
+"""Bloodshot AOV EXR decoder for depth, semantic and instance segmentation.
+
+The local tip visibility heuristic can accept depth agreement without a nib
+pixel. It is not a test for direct line of sight to the mathematical apex.
 
 Matches Bloodshot's `aov_id_rgb()` in `third_party/bloodshot/src/linux/trace/aov.c`
 to decode IEEE-754 HALF-precision RGB instance hashes back to exact integer draw IDs.

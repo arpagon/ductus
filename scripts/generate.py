@@ -72,14 +72,15 @@ def main() -> int:
         help="Override studio HDRI illumination (default: true for skinned_v2, false for articulated_v1).",
     )
     parser.add_argument("--spp", type=int, default=None, help="Override beauty samples per pixel.")
-    parser.add_argument(
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
         "--frames",
         type=str,
         default=None,
         help="Optional lightweight frame subset (e.g. '120' or '108,112,116,120' or '110:120:2') rendering stills + AOVs only.",
     )
     parser.add_argument("--out", type=Path, required=True, help="Output directory for generated dataset.")
-    parser.add_argument("--no-render", action="store_true", help="Skip Bloodshot rendering (simulation + document only).")
+    modes.add_argument("--no-render", action="store_true", help="Skip Bloodshot rendering (simulation + document only).")
     parser.add_argument("--keep-raw-exr", action="store_true", help="Keep representative raw EXR files for inspection.")
     args = parser.parse_args()
 

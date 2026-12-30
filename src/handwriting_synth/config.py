@@ -100,8 +100,8 @@ class RenderConfig:
     beauty_spp: int = 24
     beauty_bounces: int = 4
     beauty_denoise: int = 3
-    aov_trace_backend: str = "cpu"  # "cpu" ensures exact pixel-center pinhole guide ray
-    beauty_trace_backend: str = "wgpu"  # RTX 3090 Vulkan GPU
+    aov_trace_backend: str = "cpu"  # Sharp pinhole pass; a single sample can be offset from pixel center.
+    beauty_trace_backend: str = "wgpu"  # Vulkan on Linux
     shutter_deg: float = 120.0
     aov_stride: int = 1  # 1 = every frame
     use_hdri: Optional[bool] = None  # None -> True for skinned_v2, False for articulated_v1
@@ -146,6 +146,22 @@ class SceneConfig:
                 f_stop=7.1,
             ),
         ]
+
+    def validate(self) -> None:
+        """Reject settings that break timing, labels or the current Bloodshot film."""
+        if not self.text.strip():
+            raise ValueError("text must contain at least one non-space character")
+        if self.style.line_spacing_mm <= 0 or self.style.writing_speed_mm_s <= 0:
+            raise ValueError("Line spacing and writing speed must be positive")
+        if len({camera.name for camera in self.cameras}) != len(self.cameras):
+            raise ValueError("Camera names must be unique: they key the frame annotations")
+        r = self.render
+        if not isinstance(r.fps, int) or r.fps < 1:
+            raise ValueError("fps must be a positive integer")
+        if any(not isinstance(n, int) or n < 64 or n % 2 for n in (r.width_px, r.height_px)):
+            raise ValueError("Render dimensions must be even integers of at least 64 pixels")
+        if r.shutter_deg != 120.0 or r.aov_stride != 1:
+            raise ValueError("This film supports a 120-degree beauty shutter and aov_stride=1")
 
     def to_dict(self) -> dict:
         return asdict(self)

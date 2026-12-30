@@ -132,7 +132,7 @@ def _draw_gt_overlay(rgb: np.ndarray, cam_gt: Dict, frame_gt: Dict) -> np.ndarra
     z_m = cam_gt["pen_tip_depth_m"]
     err_mm = cam_gt.get("pen_tip_depth_error_mm")
     err_str = f"err={err_mm:.2f}mm" if err_mm is not None else "occ"
-    status = f"{'DOWN' if pd else 'UP'} | {'VIS' if is_vis else 'OCC'} | z={z_m:.3f}m ({err_str})"
+    status = f"{'DOWN' if pd else 'UP'} | {'VIS?' if is_vis else 'OCC?'} | z={z_m:.3f}m ({err_str})"
     cv2.rectangle(vis, (6, 6), (min(vis.shape[1] - 6, 360), 28), (18, 18, 22), -1)
     cv2.putText(vis, status, (12, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (240, 240, 245), 1, cv2.LINE_AA)
     return vis
@@ -208,13 +208,21 @@ def run_generation_pipeline(
     """
     t_total_0 = time.perf_counter()
     cfg.ensure_default_cameras()
-    out_dir.mkdir(parents=True, exist_ok=True)
+    cfg.validate()
+    out_dir = out_dir.resolve()
+    experiment_root = experiment_root.resolve()
     assets_root = experiment_root / "assets"
     bs_root = experiment_root / "third_party" / "bloodshot"
     bs_bin = bs_root / "target" / "handwriting_studio"
-    if not bs_bin.is_file():
-        raise FileNotFoundError(f"Compiled Bloodshot binary missing: {bs_bin}")
+    if not render_videos and selected_frames is not None:
+        raise ValueError("Select either --no-render or --frames, not both")
+    if render_videos and not bs_bin.is_file():
+        raise FileNotFoundError(
+            f"Compiled Bloodshot binary missing: {bs_bin}. "
+            "Run bash scripts/build_renderer.sh --setup or use --no-render."
+        )
 
+    out_dir.mkdir(parents=True, exist_ok=True)
     timings: Dict[str, float] = {}
 
     # 1. Trajectory & Biomechanical Hand Rig
@@ -256,30 +264,36 @@ def run_generation_pipeline(
         "HW_DENOISE": str(cfg.render.beauty_denoise),
         "HW_SEED": str(cfg.seed),
     }
-    lint_proc = subprocess.run(
-        [str(bs_bin), "--lint"],
-        cwd=str(bs_root),
-        env={
-            **os.environ,
-            **base_env,
-            "HW_CAM": "0",
-            "HW_AOV": "0",
-            "HW_FRAME_START": "0",
-            "HW_FRAME_END": "0",
-        },
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    lint_status = (lint_proc.stdout + lint_proc.stderr).strip()
+    lint_status = "skipped (simulation only)"
+    if render_videos:
+        lint_proc = subprocess.run(
+            [str(bs_bin), "--lint"],
+            cwd=str(bs_root),
+            env={
+                **os.environ,
+                **base_env,
+                "HW_CAM": "0",
+                "HW_AOV": "0",
+                "HW_FRAME_START": "0",
+                "HW_FRAME_END": "0",
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        lint_status = (lint_proc.stdout + lint_proc.stderr).strip()
+        if lint_proc.returncode:
+            raise RuntimeError(f"Bloodshot lint failed: {lint_status}")
 
     # 5. Per-Camera Beauty Render + Pinhole AOV Export & Decoding
     videos_dir = out_dir / "videos"
-    videos_dir.mkdir(parents=True, exist_ok=True)
-    decoder = AovIdDecoder(
-        max_label=64 + len(cfg.occluders) + len(traj.ink_segments) + 16,
-        draw_manifest=ann["draw_order_manifest"],
-    )
+    if render_videos:
+        if selected_frames is None:
+            videos_dir.mkdir(parents=True, exist_ok=True)
+        decoder = AovIdDecoder(
+            max_label=64 + len(cfg.occluders) + len(traj.ink_segments) + 16,
+            draw_manifest=ann["draw_order_manifest"],
+        )
 
     beauty_times: Dict[str, float] = {}
     aov_times: Dict[str, float] = {}
@@ -292,9 +306,10 @@ def run_generation_pipeline(
     rep_frame = pen_down_frames[len(pen_down_frames) // 2] if pen_down_frames else (n_frames // 2)
     target_frames: Optional[List[int]] = None
     if selected_frames is not None:
-        target_frames = sorted({max(0, min(n_frames - 1, int(k))) for k in selected_frames})
-        if target_frames:
-            rep_frame = target_frames[len(target_frames) // 2]
+        target_frames = sorted(set(selected_frames))
+        if not target_frames or target_frames[0] < 0 or target_frames[-1] >= n_frames:
+            raise ValueError(f"Select at least one frame in the range 0..{n_frames - 1}")
+        rep_frame = target_frames[len(target_frames) // 2]
 
     if render_videos and target_frames is not None:
         # Lightweight targeted-frame mode: beauty PNGs + exact pinhole CPU AOVs per requested frame
@@ -471,32 +486,23 @@ def run_generation_pipeline(
 
                 # 5c. Decode EXRs -> float32 metric depth (.npy), semantic seg (.png), instance seg (.png)
                 t_dec0 = time.perf_counter()
-                last_z: Optional[np.ndarray] = None
-                last_sem: Optional[np.ndarray] = None
-                last_inst: Optional[np.ndarray] = None
-
                 for k in range(n_frames):
                     id_exr = tmp_dir / f"f{k}_id.exr"
                     dp_exr = tmp_dir / f"f{k}_depth.exr"
-                    if id_exr.is_file() and dp_exr.is_file():
-                        inst_map, sem_map, n_unk = decoder.decode_id_exr(id_exr)
-                        aov_unknown_pixels += n_unk
-                        z_map = read_depth_exr(dp_exr)
-                        last_inst, last_sem, last_z = inst_map, sem_map, z_map
-                        if keep_raw_exr and k == rep_frame:
-                            shutil.copy2(id_exr, cam_aov_dir / f"f{k:04d}_id.exr")
-                            shutil.copy2(dp_exr, cam_aov_dir / f"f{k:04d}_depth.exr")
-                    else:
-                        # Defensive fallback if a static frame was deduplicated
-                        if last_z is None:
-                            raise RuntimeError(f"Missing AOV EXR for frame 0 on {cam_tag}")
-                        inst_map, sem_map, z_map = last_inst, last_sem, last_z
+                    if not id_exr.is_file() or not dp_exr.is_file():
+                        raise RuntimeError(f"Missing AOV EXR for frame {k} on {cam_tag}")
+                    inst_map, sem_map, n_unk = decoder.decode_id_exr(id_exr)
+                    aov_unknown_pixels += n_unk
+                    z_map = read_depth_exr(dp_exr)
+                    if keep_raw_exr and k == rep_frame:
+                        shutil.copy2(id_exr, cam_aov_dir / f"f{k:04d}_id.exr")
+                        shutil.copy2(dp_exr, cam_aov_dir / f"f{k:04d}_depth.exr")
 
                     np.save(str(dep_dir / f"frame_{k:04d}.npy"), z_map.astype(np.float32))
                     cv2.imwrite(str(sem_dir / f"frame_{k:04d}.png"), sem_map)
                     cv2.imwrite(str(ins_dir / f"frame_{k:04d}.png"), inst_map)
 
-                    # Dual-verify pen-tip visibility & depth parity in annotations
+                    # Estimate local tip visibility from the mask and depth neighborhood.
                     cam_gt = ann["frames"][k]["cameras"][cam.name]
                     u_px, v_px = cam_gt["pen_tip_2d_px"]
                     z_exp = cam_gt["pen_tip_depth_m"]
@@ -520,7 +526,7 @@ def run_generation_pipeline(
     timings["aov_render_per_cam_s"] = aov_times
     timings["aov_decode_per_cam_s"] = decode_times
 
-    # 6. Write Final Verified Annotations JSON
+    # 6. Write simulation truth and any available render diagnostics.
     ann_path = out_dir / "annotations.json"
     ann_sha = save_json_deterministic(ann, ann_path)
 
@@ -537,10 +543,13 @@ def run_generation_pipeline(
     total_bytes = sum(p.stat().st_size for p in out_dir.rglob("*") if p.is_file())
     timings["total_wall_s"] = round(time.perf_counter() - t_total_0, 4)
 
+    rendered_frames = [] if not render_videos else (
+        target_frames if target_frames is not None else list(range(n_frames))
+    )
     scene_manifest = {
         "schema_version": "1.0.0",
         "generator": "handwriting_synth",
-        "renderer": "bloodshot-0.1.0",
+        "renderer": "bloodshot-0.1.0" if render_videos else None,
         "platform": {
             "system": platform.system(),
             "release": platform.release(),
@@ -551,7 +560,7 @@ def run_generation_pipeline(
         "summary": {
             "hand_mode": cfg.writer.hand_mode,
             "use_hdri": cfg.render.use_hdri if cfg.render.use_hdri is not None else (cfg.writer.hand_mode == "skinned_v2"),
-            "rendered_frames": target_frames if target_frames is not None else list(range(n_frames)),
+            "rendered_frames": rendered_frames,
             "num_frames": n_frames,
             "fps": fps,
             "duration_s": round(traj.total_duration_s, 6),

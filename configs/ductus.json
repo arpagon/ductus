@@ -1,0 +1,47 @@
+{
+  "scenario_name": "ductus",
+  "text": "Ductus",
+  "seed": 42,
+  "style": {
+    "font": "EMSCasualHand",
+    "x_height_mm": 7.5,
+    "slant_deg": 8.0,
+    "writing_speed_mm_s": 78.0
+  },
+  "writer": {
+    "hand_mode": "skinned_v2",
+    "grip": "dynamic_tripod",
+    "handedness": "right"
+  },
+  "paper": {
+    "style": "blank",
+    "margin_left_m": 0.052,
+    "margin_top_m": 0.052
+  },
+  "cameras": [
+    {
+      "name": "overhead",
+      "eye": [-0.018, 0.265, 0.010],
+      "target": [-0.018, 0.0, 0.006],
+      "fov_y_deg": 29.0
+    },
+    {
+      "name": "oblique",
+      "eye": [-0.135, 0.135, 0.105],
+      "target": [-0.022, 0.020, -0.004],
+      "fov_y_deg": 29.0
+    },
+    {
+      "name": "low",
+      "eye": [-0.060, 0.079, 0.162],
+      "target": [-0.024, 0.018, -0.006],
+      "fov_y_deg": 26.0
+    }
+  ],
+  "render": {
+    "width_px": 640,
+    "height_px": 360,
+    "fps": 30,
+    "beauty_spp": 16
+  }
+}
